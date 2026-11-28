@@ -20,9 +20,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-_DEFAULT_REPO = os.environ.get("COREFEED_REPO", "alanhsun/CoreFeed").strip().strip("/") or "alanhsun/CoreFeed"
-_DEFAULT_BRANCH = os.environ.get("AG_GITHUB_BRANCH", "ag-snapshot").strip() or "ag-snapshot"
-DEFAULT_GITHUB_SNAPSHOT_BASE = f"https://raw.githubusercontent.com/{_DEFAULT_REPO}/{_DEFAULT_BRANCH}"
+def get_default_github_snapshot_base():
+    """动态读取 COREFEED_REPO 与 AG_GITHUB_BRANCH 构造默认 GitHub 快照 Raw 基础目录"""
+    repo = os.environ.get("COREFEED_REPO", "alanhsun/CoreFeed").strip().strip("/") or "alanhsun/CoreFeed"
+    branch = os.environ.get("AG_GITHUB_BRANCH", "ag-snapshot").strip() or "ag-snapshot"
+    return f"https://raw.githubusercontent.com/{repo}/{branch}"
+
+
+DEFAULT_GITHUB_SNAPSHOT_BASE = get_default_github_snapshot_base()
 DEFAULT_SEGMENT_CHARS = 240
 DEFAULT_ORAL_CHARS = 280
 
@@ -52,6 +57,7 @@ def open_url(req, timeout=6.0):
 
 def load_dotenv_files():
     """按优先级加载本地环境变量文件（不覆盖已存在的系统环境变量）"""
+    global DEFAULT_GITHUB_SNAPSHOT_BASE
     script_dir = Path(__file__).resolve().parent
     skill_dir = script_dir.parent
     hermes_home = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
@@ -76,6 +82,7 @@ def load_dotenv_files():
                     os.environ[key] = val
         except Exception:
             pass
+    DEFAULT_GITHUB_SNAPSHOT_BASE = get_default_github_snapshot_base()
 
 
 def discover_openxiaoai_base_url(explicit_url=None):
@@ -162,6 +169,7 @@ def clean_inline_tts(text):
     s = re.sub(r"`([^`]+)`", r"\1", s)
     s = re.sub(r"[*_~#]+", "", s)
     s = re.sub(r"\s*\([A-Za-z0-9\s.&'-]+\)", "", s)
+    s = re.sub(r"(?<=\d)\.(?=\d)", "点", s)
     s = re.sub(r"[ \t]+", " ", s)
     s = re.sub(r"([。！？；，、])\1+", r"\1", s)
     s = re.sub(r"\s+([。！？；，、：])", r"\1", s)
@@ -477,6 +485,17 @@ def build_briefing_locally(raw_items, raw_summary, last_updated, published_by, a
     }
 
 
+def _build_github_url_candidates(url):
+    """构造 GitHub Raw 与 ghfast.top 镜像回退候选 URL 列表"""
+    clean = str(url or "").strip()
+    if not clean:
+        return []
+    candidates = [clean]
+    if clean.startswith("https://raw.githubusercontent.com/"):
+        candidates.append(f"https://ghfast.top/{clean}")
+    return candidates
+
+
 def fetch_briefing_with_failover(args):
     """
     多级零延迟读取瀑布流：
@@ -541,30 +560,30 @@ def fetch_briefing_with_failover(args):
         except Exception as exc:
             errors.append(f"{ai_url}: {exc}")
 
-    # 回退至 GitHub ag-snapshot 分支
+    # 回退至 GitHub ag-snapshot 分支（支持直连 raw.githubusercontent.com 失败后自动回退 ghfast.top 镜像）
     gh_base = (
         getattr(args, "github_base", None)
         or os.environ.get("COREFEED_GITHUB_SNAPSHOT_BASE", "").strip()
-        or DEFAULT_GITHUB_SNAPSHOT_BASE
+        or get_default_github_snapshot_base()
     ).rstrip("/")
 
     for filename in ("briefing.json", "news.json"):
-        gh_url = f"{gh_base}/{filename}"
-        try:
-            snap = http_json(gh_url, timeout=10.0)
-            items = snap.get("items") if filename == "briefing.json" else (snap.get("news") or snap.get("articles") or [])
-            summary_obj = snap.get("overview") if filename == "briefing.json" else (snap.get("summaryArticle") or snap.get("summary"))
-            built = build_briefing_locally(
-                items,
-                summary_obj,
-                snap.get("lastUpdated") or snap.get("publishedAt"),
-                snap.get("publishedBy") or snap.get("clientId"),
-                args,
-            )
-            built["_dataSource"] = f"github:{gh_url}"
-            return built
-        except Exception as exc:
-            errors.append(f"{gh_url}: {exc}")
+        for gh_url in _build_github_url_candidates(f"{gh_base}/{filename}"):
+            try:
+                snap = http_json(gh_url, timeout=10.0)
+                items = snap.get("items") if filename == "briefing.json" else (snap.get("news") or snap.get("articles") or [])
+                summary_obj = snap.get("overview") if filename == "briefing.json" else (snap.get("summaryArticle") or snap.get("summary"))
+                built = build_briefing_locally(
+                    items,
+                    summary_obj,
+                    snap.get("lastUpdated") or snap.get("publishedAt"),
+                    snap.get("publishedBy") or snap.get("clientId"),
+                    args,
+                )
+                built["_dataSource"] = f"github:{gh_url}"
+                return built
+            except Exception as exc:
+                errors.append(f"{gh_url}: {exc}")
 
     raise RuntimeError("无法从局域网 CoreFeed 或 GitHub 快照读取新闻数据：\n  - " + "\n  - ".join(errors))
 
@@ -709,9 +728,14 @@ def cmd_stop(args):
 def cmd_status(args):
     lan_candidates = discover_corefeed_lan_candidates(args.corefeed_url)
     xiaoai_base = discover_openxiaoai_base_url(args.xiaoai_url)
+    gh_base = (
+        getattr(args, "github_base", None)
+        or os.environ.get("COREFEED_GITHUB_SNAPSHOT_BASE", "").strip()
+        or get_default_github_snapshot_base()
+    ).rstrip("/")
     report = {
         "corefeedLan": {"url": lan_candidates[0], "reachable": False},
-        "corefeedGithubFallback": {"url": f"{DEFAULT_GITHUB_SNAPSHOT_BASE}/news.json", "reachable": False},
+        "corefeedGithubFallback": {"url": f"{gh_base}/news.json", "reachable": False},
         "openXiaoAiBridge": {"url": xiaoai_base, "reachable": False, "speakerReady": False},
     }
 
@@ -726,17 +750,20 @@ def cmd_status(args):
     except Exception as exc:
         report["corefeedLan"]["error"] = str(exc)
 
-    gh_base = (getattr(args, "github_base", None) or os.environ.get("COREFEED_GITHUB_SNAPSHOT_BASE") or DEFAULT_GITHUB_SNAPSHOT_BASE).rstrip("/")
+    gh_reachable = False
     for fn in ("briefing.json", "news.json"):
-        test_url = f"{gh_base}/{fn}"
-        try:
-            req = urllib.request.Request(test_url, method="HEAD", headers={"User-Agent": "CoreFeed-Hermes-Skill/2.0"})
-            with open_url(req, timeout=6.0) as resp:
-                if 200 <= resp.status < 400:
-                    report["corefeedGithubFallback"] = {"url": test_url, "reachable": True}
-                    break
-        except Exception as exc:
-            report["corefeedGithubFallback"] = {"url": test_url, "reachable": False, "error": str(exc)}
+        for test_url in _build_github_url_candidates(f"{gh_base}/{fn}"):
+            try:
+                req = urllib.request.Request(test_url, method="HEAD", headers={"User-Agent": "CoreFeed-Hermes-Skill/2.0"})
+                with open_url(req, timeout=6.0) as resp:
+                    if 200 <= resp.status < 400:
+                        report["corefeedGithubFallback"] = {"url": test_url, "reachable": True}
+                        gh_reachable = True
+                        break
+            except Exception as exc:
+                report["corefeedGithubFallback"] = {"url": test_url, "reachable": False, "error": str(exc)}
+        if gh_reachable:
+            break
 
     try:
         xh = http_json(f"{xiaoai_base}/api/health", timeout=3.0)

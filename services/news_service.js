@@ -84,14 +84,11 @@ class NewsService {
 
     async loadLocalData() {
         try {
-            const dataFile = path.join(__dirname, '..', 'data', 'news.json');
+            const dataFile = config.storage?.newsFile || path.join(__dirname, '..', 'data', 'news.json');
             const data = await readJsonFile(dataFile);
             if (data && Array.isArray(data.news)) {
                 if (this.stateManager) {
-                    this.stateManager.updateNewsData(data.news, data.news);
-                    if (data.lastUpdated) {
-                        this.stateManager.set('lastUpdated', data.lastUpdated);
-                    }
+                    this.stateManager.updateNewsData(data.news, data.news, data.lastUpdated || null);
                 } else {
                     this.newsData = data.news;
                     this.lastUpdated = data.lastUpdated ? new Date(data.lastUpdated) : null;
@@ -100,20 +97,29 @@ class NewsService {
                 return true;
             }
             return false;
-        } catch (error) {
+        } catch (_error) {
             return false;
         }
     }
 
-    async saveLocalData(data = null) {
-        const dataDir = path.join(__dirname, '..', 'data');
-        const dataFile = path.join(dataDir, 'news.json');
+    async saveLocalData(data = null, lastUpdated = null, extraMeta = null) {
+        const dataFile = config.storage?.newsFile || path.join(__dirname, '..', 'data', 'news.json');
+        const dataDir = path.dirname(dataFile);
         await ensureDirectoryExists(dataDir);
 
         const list = data || this.getNewsData();
+        let effectiveLastUpdated = new Date().toISOString();
+        if (lastUpdated) {
+            const parsed = lastUpdated instanceof Date ? lastUpdated : new Date(lastUpdated);
+            if (!isNaN(parsed.getTime())) {
+                effectiveLastUpdated = parsed.toISOString();
+            }
+        }
+        const meta = extraMeta && typeof extraMeta === 'object' ? extraMeta : {};
         await writeJsonFile(dataFile, {
+            ...meta,
             news: list,
-            lastUpdated: new Date().toISOString(),
+            lastUpdated: effectiveLastUpdated,
             total: list.length
         });
     }

@@ -32,6 +32,10 @@ jobs:
 
       - name: Run shell syntax and ShellCheck static checks
         run: |
+          if grep -l "$(printf '\r')" deploy-router.sh docker-entrypoint.sh integrations/hermes-skill/install.sh; then
+            echo "ERROR: CRLF line endings detected in shell script(s)" >&2
+            exit 1
+          fi
           sh -n deploy-router.sh
           sh -n docker-entrypoint.sh
           sh -n integrations/hermes-skill/install.sh

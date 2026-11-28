@@ -17,7 +17,7 @@ require('dotenv').config();
 const axios = require('axios');
 const config = require('../config');
 const logger = require('../utils/logger');
-const { getHttpsAgent } = require('../utils/network_config');
+const { getHttpsAgent, isLocalOrLanUrl } = require('../utils/network_config');
 const stateManager = require('../services/state_manager');
 const { AudioBroadcastService } = require('../services/audio_broadcast_service');
 
@@ -196,12 +196,19 @@ async function runTtsSynthesis(customOptions = {}) {
         return { success: true, dryRun: true };
     }
 
-    await stateManager.loadFromFile();
-    const audioSvc = new AudioBroadcastService(null, stateManager);
+    const resolvedDataDir = path.resolve(opts.dataDir);
+    const defaultDataDir = path.resolve(config.storage?.dataDir || path.join(__dirname, '..', 'data'));
+    const isCustomDataDir = resolvedDataDir !== defaultDataDir;
+    const stateFilePath = isCustomDataDir ? path.join(resolvedDataDir, 'state.json') : null;
+
+    await stateManager.loadFromFile(stateFilePath);
+    const audioSvc = new AudioBroadcastService(null, stateManager, {
+        dataDir: resolvedDataDir
+    });
     const bundle = await audioSvc.loadLocalBundle();
     if (bundle) {
         stateManager.updateAudioBroadcast(bundle, false);
-        await stateManager.saveToFile();
+        await stateManager.saveToFile(stateFilePath);
     }
 
     if (!opts.localOnly && opts.target && bundle) {
@@ -213,16 +220,7 @@ async function runTtsSynthesis(customOptions = {}) {
             headers['X-Publish-Secret'] = opts.secret;
             headers['x-api-key'] = opts.secret;
         }
-        let isLocalTarget = false;
-        try {
-            const host = new URL(publishAudioUrl).hostname.toLowerCase();
-            isLocalTarget =
-                host === 'localhost' ||
-                host === '127.0.0.1' ||
-                host === '::1' ||
-                host.startsWith('192.168.') ||
-                host.startsWith('10.');
-        } catch (_) {}
+        const isLocalTarget = isLocalOrLanUrl(publishAudioUrl);
 
         const targetTracks = opts.mode === 'both' ? ['news', 'pulse'] : [opts.mode];
         for (const tk of targetTracks) {
@@ -246,8 +244,22 @@ async function runTtsSynthesis(customOptions = {}) {
                     }
                 );
                 logger.success('AG-TTS', `已实时热推 ${tk} 语音播报至 ${publishAudioUrl}`);
-            } catch (_) {
-                // Ignore if local web server is not running; ag-publish / ag-sync-pulse pushes to GitHub ag-snapshot
+            } catch (httpErr) {
+                const status = httpErr?.response?.status;
+                const isConnDown =
+                    httpErr?.code === 'ECONNREFUSED' ||
+                    httpErr?.code === 'ECONNRESET' ||
+                    httpErr?.name === 'AggregateError' ||
+                    (Array.isArray(httpErr?.errors) && httpErr.errors.some(e => e?.code === 'ECONNREFUSED' || e?.code === 'ECONNRESET'));
+                if (isConnDown && !status) {
+                    logger.info('AG-TTS', `目标 Web 服务 ${publishAudioUrl} 未运行，已完成本地落盘（稍后将随快照同步）`);
+                } else {
+                    const detail = httpErr?.response?.data?.message || httpErr?.message || String(httpErr);
+                    logger.warn(
+                        'AG-TTS',
+                        `热推 ${tk} 语音播报至 ${publishAudioUrl} 失败${status ? ` (HTTP ${status})` : ''}: ${detail}`
+                    );
+                }
             }
         }
     }

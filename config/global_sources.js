@@ -1021,7 +1021,7 @@ function getGlobalSourceMatrix() {
         if (fs.existsSync(MATRIX_STORAGE_PATH)) {
             customState = JSON.parse(fs.readFileSync(MATRIX_STORAGE_PATH, 'utf8'));
         }
-    } catch (e) {
+    } catch (_e) {
         // 忽略读取异常
     }
 

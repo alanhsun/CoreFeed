@@ -127,7 +127,48 @@ class NetworkConfig {
     }
 }
 
+/**
+ * 判断目标 URL 是否指向本机回环或局域网私有主机（用于直连绕过系统代理）
+ */
+function isLocalOrLanUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    try {
+        const host = new URL(rawUrl.trim()).hostname.toLowerCase().replace(/\.$/, '');
+        if (!host) return false;
+        if (
+            host === 'localhost' ||
+            host === '127.0.0.1' ||
+            host === '::1' ||
+            host === '[::1]' ||
+            host === 'host.docker.internal' ||
+            host.endsWith('.localhost') ||
+            host.endsWith('.local') ||
+            host.endsWith('.lan') ||
+            host.endsWith('.internal')
+        ) {
+            return true;
+        }
+        const unbracketed = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+        if (
+            unbracketed === '::1' ||
+            /^fe80:/i.test(unbracketed) ||
+            /^f[cd][0-9a-f]{2}:/i.test(unbracketed)
+        ) {
+            return true;
+        }
+        return (
+            /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(unbracketed) ||
+            /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(unbracketed) ||
+            /^192\.168\.\d{1,3}\.\d{1,3}$/.test(unbracketed) ||
+            /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(unbracketed)
+        );
+    } catch (_) {
+        return false;
+    }
+}
+
 NetworkConfig.isInsecureTlsAllowed = isInsecureTlsAllowed;
 NetworkConfig.getHttpsAgent = getHttpsAgent;
+NetworkConfig.isLocalOrLanUrl = isLocalOrLanUrl;
 
 module.exports = NetworkConfig;

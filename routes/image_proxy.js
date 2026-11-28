@@ -13,6 +13,7 @@ const dns = require('dns');
 const net = require('net');
 const axios = require('axios');
 const config = require('../config');
+const logger = require('../utils/logger');
 const { isSafeHttpUrl, ByteBoundedCache } = require('../utils/helpers');
 const { getHttpsAgent } = require('../utils/network_config');
 const asyncHandler = require('../utils/async_handler');
@@ -20,6 +21,9 @@ const asyncHandler = require('../utils/async_handler');
 const MAX_REDIRECT_HOPS = 3;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MIN_IMAGE_BYTES = 32;
+const HOTLINK_RETRY_HTTP_STATUSES = new Set([400, 401, 403, 406, 451]);
+const HOTLINK_RETRY_NET_CODES = new Set(['ECONNRESET', 'EPIPE', 'ERR_SOCKET_CLOSED']);
+let envProxyNoted = false;
 
 const ALLOWED_IMAGE_MIME_TYPES = new Set([
     'image/jpeg',
@@ -49,23 +53,32 @@ blockedIpList.addSubnet('203.0.113.0', 24, 'ipv4');
 blockedIpList.addSubnet('224.0.0.0', 4, 'ipv4');
 blockedIpList.addSubnet('240.0.0.0', 4, 'ipv4');
 
-// IPv6 unspecified / loopback / unique-local / link-local / multicast
+// IPv6 unspecified / loopback / IPv4-compatible / IPv4-translated / unique-local / link-local / deprecated site-local / discard / documentation / multicast / transition ranges (NAT64, 6to4, Teredo)
 blockedIpList.addAddress('::', 'ipv6');
 blockedIpList.addAddress('::1', 'ipv6');
+blockedIpList.addSubnet('::', 96, 'ipv6');
+blockedIpList.addSubnet('::ffff:0:0:0', 96, 'ipv6');
+blockedIpList.addSubnet('100::', 64, 'ipv6');
 blockedIpList.addSubnet('fc00::', 7, 'ipv6');
 blockedIpList.addSubnet('fe80::', 10, 'ipv6');
+blockedIpList.addSubnet('fec0::', 10, 'ipv6');
 blockedIpList.addSubnet('ff00::', 8, 'ipv6');
+blockedIpList.addSubnet('64:ff9b::', 96, 'ipv6');
+blockedIpList.addSubnet('64:ff9b:1::', 48, 'ipv6');
+blockedIpList.addSubnet('2002::', 16, 'ipv6');
+blockedIpList.addSubnet('2001::', 32, 'ipv6');
+blockedIpList.addSubnet('2001:db8::', 32, 'ipv6');
 
 /**
- * 提取 IPv4-mapped IPv6 地址中的 IPv4（兼容 ::ffff:127.0.0.1 与 ::ffff:7f00:1）
+ * 提取 IPv4-mapped IPv6 地址中的 IPv4（兼容 ::ffff:127.0.0.1、::ffff:7f00:1 及展开形式）
  */
 function extractMappedIpv4(ip) {
     const lower = String(ip || '').toLowerCase();
-    const dotted = lower.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+    const dotted = lower.match(/^(?:(?:0{1,4}:){5}|::)ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
     if (dotted && net.isIPv4(dotted[1])) {
         return dotted[1];
     }
-    const hexMapped = lower.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    const hexMapped = lower.match(/^(?:(?:0{1,4}:){5}|::)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
     if (hexMapped) {
         const hi = parseInt(hexMapped[1], 16);
         const lo = parseInt(hexMapped[2], 16);
@@ -113,14 +126,13 @@ function isBlockedHostname(hostname) {
 }
 
 /**
- * 校验目标 URL 合法性并解析 DNS，确认全部解析结果均为公网地址
+ * 快速同步校验目标 URL 合法性、保留主机名与字面量 IP（无 DNS IO，供缓存命中快速放行与前置过滤）
  */
-async function validateProxyTarget(rawUrl, options = {}) {
-    const lookupFn = options.dnsLookup || ((host) => dns.promises.lookup(host, { all: true, verbatim: true }));
-
+function validateProxyUrlStatic(rawUrl) {
     if (typeof rawUrl !== 'string' || !isSafeHttpUrl(rawUrl)) {
         const err = new Error('无效的图片地址');
         err.statusCode = 400;
+        err.isValidationError = true;
         throw err;
     }
 
@@ -128,6 +140,7 @@ async function validateProxyTarget(rawUrl, options = {}) {
     if (!['http:', 'https:'].includes(parsed.protocol)) {
         const err = new Error('不支持的 URL 协议');
         err.statusCode = 400;
+        err.isValidationError = true;
         throw err;
     }
 
@@ -135,16 +148,203 @@ async function validateProxyTarget(rawUrl, options = {}) {
     if (isBlockedHostname(bareHost)) {
         const err = new Error('禁止访问内网或保留主机');
         err.statusCode = 403;
+        err.isValidationError = true;
         throw err;
     }
 
     const literalVersion = net.isIP(bareHost);
+    if (literalVersion && isBlockedIpAddress(bareHost)) {
+        const err = new Error('禁止访问私网或保留 IP');
+        err.statusCode = 403;
+        err.isValidationError = true;
+        throw err;
+    }
+
+    return { parsed, bareHost, literalVersion };
+}
+
+/**
+ * 严格校验自定义快照同步 URL（拦截非 http(s) 与私网/内网/元数据 SSRF 目标；
+ * 仅在 NODE_ENV === 'test' 或 ALLOW_LOCAL_SNAPSHOT_URL === 'true' 时允许 localhost/127.0.0.1/::1）
+ */
+function validateSnapshotUrl(rawUrl, options = {}) {
+    if (typeof rawUrl !== 'string' || !isSafeHttpUrl(rawUrl)) {
+        const err = new Error('快照地址必须为有效的 http(s) URL');
+        err.statusCode = 400;
+        err.isValidationError = true;
+        throw err;
+    }
+
+    const parsed = new URL(rawUrl.trim());
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+        const err = new Error('快照地址仅支持 http(s) 协议');
+        err.statusCode = 400;
+        err.isValidationError = true;
+        throw err;
+    }
+
+    const bareHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+    const allowLocal = options.allowLocal !== undefined
+        ? Boolean(options.allowLocal)
+        : (
+            process.env.NODE_ENV === 'test' ||
+            String(process.env.ALLOW_LOCAL_SNAPSHOT_URL || '').trim().toLowerCase() === 'true'
+        );
+
+    const isExplicitLoopback = bareHost === 'localhost' || bareHost === '127.0.0.1' || bareHost === '::1';
+    if (allowLocal && isExplicitLoopback) {
+        return { parsed, bareHost };
+    }
+
+    if (isBlockedHostname(bareHost)) {
+        const err = new Error(`禁止使用内网或保留主机作为快照同步源 (SSRF Blocked): ${bareHost}`);
+        err.statusCode = 400;
+        err.code = 'SSRF_BLOCKED';
+        err.isValidationError = true;
+        throw err;
+    }
+
+    const literalVersion = net.isIP(bareHost);
+    if (literalVersion && isBlockedIpAddress(bareHost)) {
+        const err = new Error(`禁止使用私网或保留 IP 作为快照同步源 (SSRF Blocked): ${bareHost}`);
+        err.statusCode = 400;
+        err.code = 'SSRF_BLOCKED';
+        err.isValidationError = true;
+        throw err;
+    }
+
+    return { parsed, bareHost, literalVersion, allowLocal };
+}
+
+/**
+ * 构建固定解析 IP 的 Node dns.lookup 包装器（防御 DNS 重绑定，兼容 autoSelectFamily 的 all:true 查询）
+ */
+function createPinnedLookup(bareHost, resolvedAddressOrList) {
+    const expectedHost = String(bareHost || '').trim().replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+    const records = (Array.isArray(resolvedAddressOrList) ? resolvedAddressOrList : [resolvedAddressOrList])
+        .filter((rec) => rec && rec.address)
+        .map((rec) => ({
+            address: String(rec.address),
+            family: rec.family || net.isIP(String(rec.address)) || 4
+        }));
+
+    return (hostname, opts, cb) => {
+        const callback = typeof opts === 'function' ? opts : cb;
+        const lookupOpts = typeof opts === 'function' ? {} : (opts || {});
+        const normHost = String(hostname || '').trim().replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+        if (normHost === expectedHost && records.length > 0) {
+            if (lookupOpts.all) {
+                return callback(null, records.map((r) => ({ address: r.address, family: r.family })));
+            }
+            const reqFamily = Number(lookupOpts.family);
+            const matched = (reqFamily === 4 || reqFamily === 6)
+                ? (records.find((r) => r.family === reqFamily) || records[0])
+                : records[0];
+            return callback(null, matched.address, matched.family);
+        }
+        return dns.lookup(hostname, lookupOpts, callback);
+    };
+}
+
+/**
+ * 异步校验快照/远端音频目标 URL 并执行 DNS 解析校验，拦截 DNS 解析至私网/元数据/保留网段的 SSRF 与 DNS 重绑定；
+ * 仅在 allowLocal（NODE_ENV === 'test' 或 ALLOW_LOCAL_SNAPSHOT_URL === 'true'）时放行显式 localhost/127.0.0.1/::1 环回地址。
+ */
+async function validateSnapshotTarget(rawUrl, options = {}) {
+    const lookupFn = options.dnsLookup || ((host) => dns.promises.lookup(host, { all: true, verbatim: true }));
+    const allowLocal = options.allowLocal !== undefined
+        ? Boolean(options.allowLocal)
+        : (
+            process.env.NODE_ENV === 'test' ||
+            String(process.env.ALLOW_LOCAL_SNAPSHOT_URL || '').trim().toLowerCase() === 'true'
+        );
+
+    const { parsed, bareHost } = validateSnapshotUrl(rawUrl, { allowLocal });
+    const literalVersion = net.isIP(bareHost);
     if (literalVersion) {
-        if (isBlockedIpAddress(bareHost)) {
-            const err = new Error('禁止访问私网或保留 IP');
-            err.statusCode = 403;
+        const record = { address: bareHost, family: literalVersion };
+        return {
+            parsed,
+            bareHost,
+            resolvedAddress: record,
+            resolvedAddresses: [record]
+        };
+    }
+
+    let records;
+    try {
+        records = await lookupFn(bareHost);
+    } catch (_) {
+        const err = new Error(`快照源主机 DNS 解析失败: ${bareHost}`);
+        err.statusCode = 502;
+        err.isValidationError = true;
+        throw err;
+    }
+
+    const normalizedRecords = (Array.isArray(records) ? records : (records ? [records] : []))
+        .filter((rec) => rec && rec.address)
+        .map((rec) => ({
+            address: String(rec.address).trim().replace(/^\[|\]$/g, ''),
+            family: rec.family || net.isIP(String(rec.address).trim().replace(/^\[|\]$/g, '')) || 4
+        }));
+
+    if (normalizedRecords.length === 0) {
+        const err = new Error(`快照源主机无有效 DNS 记录: ${bareHost}`);
+        err.statusCode = 502;
+        err.isValidationError = true;
+        throw err;
+    }
+
+    const allowLoopbackRecords = allowLocal && bareHost === 'localhost';
+    for (const rec of normalizedRecords) {
+        const isLoopbackRecord = rec.address === '127.0.0.1' || rec.address === '::1';
+        if (allowLoopbackRecords && isLoopbackRecord) {
+            continue;
+        }
+        if (isBlockedIpAddress(rec.address)) {
+            const err = new Error(`禁止快照同步源解析至私网或保留 IP (SSRF Blocked): ${bareHost} -> ${rec.address}`);
+            err.statusCode = 400;
+            err.code = 'SSRF_BLOCKED';
+            err.isValidationError = true;
             throw err;
         }
+    }
+
+    return {
+        parsed,
+        bareHost,
+        resolvedAddress: normalizedRecords[0],
+        resolvedAddresses: normalizedRecords
+    };
+}
+
+/**
+ * 判断首跳带 Referer 请求失败后是否应去掉 Referer 重试（仅针对疑似防盗链拒绝，绝不重试 404/410/5xx/超时/SSRF 拦截）
+ */
+function shouldRetryWithoutReferer(err) {
+    if (!err || err.isValidationError) return false;
+    const httpStatus = Number(err.response?.status || err.status || 0);
+    if (httpStatus > 0) {
+        return HOTLINK_RETRY_HTTP_STATUSES.has(httpStatus);
+    }
+    const code = String(err.code || '').toUpperCase();
+    if (code === 'ECONNABORTED' || code === 'ETIMEDOUT' || /timeout/i.test(String(err.message || ''))) {
+        return false;
+    }
+    if (HOTLINK_RETRY_NET_CODES.has(code)) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * 校验目标 URL 合法性并解析 DNS，确认全部解析结果均为公网地址
+ */
+async function validateProxyTarget(rawUrl, options = {}) {
+    const lookupFn = options.dnsLookup || ((host) => dns.promises.lookup(host, { all: true, verbatim: true }));
+    const { parsed, bareHost, literalVersion } = validateProxyUrlStatic(rawUrl);
+
+    if (literalVersion) {
         return {
             parsed,
             bareHost,
@@ -158,6 +358,7 @@ async function validateProxyTarget(rawUrl, options = {}) {
     } catch (_) {
         const err = new Error('目标主机 DNS 解析失败');
         err.statusCode = 502;
+        err.isValidationError = true;
         throw err;
     }
 
@@ -165,6 +366,7 @@ async function validateProxyTarget(rawUrl, options = {}) {
     if (normalizedRecords.length === 0) {
         const err = new Error('目标主机无有效 DNS 记录');
         err.statusCode = 502;
+        err.isValidationError = true;
         throw err;
     }
 
@@ -172,6 +374,7 @@ async function validateProxyTarget(rawUrl, options = {}) {
         if (!rec || !rec.address || isBlockedIpAddress(rec.address)) {
             const err = new Error('目标域名解析至受限私网或保留 IP');
             err.statusCode = 403;
+            err.isValidationError = true;
             throw err;
         }
     }
@@ -256,18 +459,22 @@ function createImageProxyHandler(options = {}) {
                 headers.Referer = `${parsed.origin}/`;
             }
 
-            const pinnedLookup = (hostname, opts, cb) => {
-                const callback = typeof opts === 'function' ? opts : cb;
-                const lookupOpts = typeof opts === 'function' ? {} : (opts || {});
-                const normHost = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
-                if (normHost === bareHost) {
-                    if (lookupOpts.all) {
-                        return callback(null, [{ address: resolvedAddress.address, family: resolvedAddress.family }]);
-                    }
-                    return callback(null, resolvedAddress.address, resolvedAddress.family);
-                }
-                return dns.lookup(hostname, lookupOpts, callback);
-            };
+            const pinnedLookup = createPinnedLookup(bareHost, resolvedAddress);
+
+            const envProxyActive = Boolean(
+                process.env.HTTP_PROXY ||
+                process.env.HTTPS_PROXY ||
+                process.env.http_proxy ||
+                process.env.https_proxy
+            );
+            const disableEnvProxy = String(process.env.IMAGE_PROXY_DISABLE_PROXY || '').trim().toLowerCase() === 'true';
+            if (envProxyActive && !disableEnvProxy && !envProxyNoted) {
+                envProxyNoted = true;
+                logger.debug(
+                    'IMAGE-PROXY',
+                    '检测到出站 HTTP(S)_PROXY 环境变量；已执行前置 SSRF 校验，若需禁用代理并严格固定出站 IP 可设 IMAGE_PROXY_DISABLE_PROXY=true'
+                );
+            }
 
             const upstream = await httpGet(currentUrl, {
                 responseType: 'arraybuffer',
@@ -277,6 +484,7 @@ function createImageProxyHandler(options = {}) {
                 maxBodyLength: MAX_IMAGE_BYTES,
                 httpsAgent: getHttpsAgent({ keepAlive: true }),
                 lookup: pinnedLookup,
+                ...(disableEnvProxy ? { proxy: false } : {}),
                 headers,
                 validateStatus: (status) => status >= 200 && status < 400
             });
@@ -286,6 +494,7 @@ function createImageProxyHandler(options = {}) {
                 if (!location || hop >= MAX_REDIRECT_HOPS) {
                     const redirErr = new Error('重定向次数超限或缺少 Location');
                     redirErr.statusCode = 502;
+                    redirErr.isValidationError = true;
                     throw redirErr;
                 }
                 currentUrl = new URL(String(location), currentUrl).toString();
@@ -297,6 +506,7 @@ function createImageProxyHandler(options = {}) {
 
         const err = new Error('重定向次数超限');
         err.statusCode = 502;
+        err.isValidationError = true;
         throw err;
     };
 
@@ -309,9 +519,9 @@ function createImageProxyHandler(options = {}) {
             return res.status(400).end();
         }
 
-        // 即使命中缓存前也先做静态主机校验，防止缓存键绕过
+        // 缓存命中前仅执行同步 URL / 主机名 / 字面量 IP 校验，零 live DNS IO
         try {
-            await validateProxyTarget(rawUrl, { dnsLookup });
+            validateProxyUrlStatic(rawUrl);
         } catch (valErr) {
             return res.status(valErr.statusCode || 400).end();
         }
@@ -330,13 +540,13 @@ function createImageProxyHandler(options = {}) {
             try {
                 upstream = await fetchWithValidatedRedirects(rawUrl, true);
             } catch (firstErr) {
-                if (firstErr && (firstErr.statusCode === 400 || firstErr.statusCode === 403)) {
+                if (!shouldRetryWithoutReferer(firstErr)) {
                     throw firstErr;
                 }
                 upstream = await fetchWithValidatedRedirects(rawUrl, false);
             }
         } catch (err) {
-            if (err && (err.statusCode === 400 || err.statusCode === 403)) {
+            if (err && err.isValidationError && (err.statusCode === 400 || err.statusCode === 403)) {
                 return res.status(err.statusCode).end();
             }
             return res.status(502).end();
@@ -368,7 +578,12 @@ module.exports = {
     ALLOWED_IMAGE_MIME_TYPES,
     isBlockedIpAddress,
     isBlockedHostname,
+    validateProxyUrlStatic,
+    validateSnapshotUrl,
+    validateSnapshotTarget,
+    createPinnedLookup,
     validateProxyTarget,
+    shouldRetryWithoutReferer,
     isSafeRasterBuffer,
     createImageProxyHandler
 };

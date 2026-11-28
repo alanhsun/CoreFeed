@@ -115,7 +115,7 @@ function checkSameOrigin(req) {
         if (!isOriginAllowed(origin, reqHost)) {
             return { ok: false, reason: 'cross-origin Origin header' };
         }
-        return { ok: true };
+        return { ok: true, hasBrowserOriginSignal: true };
     }
 
     if (referer) {
@@ -127,9 +127,10 @@ function checkSameOrigin(req) {
         } catch {
             return { ok: false, reason: 'invalid Referer header' };
         }
+        return { ok: true, hasBrowserOriginSignal: true };
     }
 
-    return { ok: true };
+    return { ok: true, hasBrowserOriginSignal: secFetchSite === 'same-origin' };
 }
 
 /**

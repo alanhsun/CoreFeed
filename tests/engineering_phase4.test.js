@@ -14,10 +14,33 @@ const path = require('node:path');
 const http = require('node:http');
 const zlib = require('node:zlib');
 const { pathToFileURL } = require('node:url');
-const { execFile } = require('node:child_process');
+const { execFile, spawnSync } = require('node:child_process');
 const { promisify } = require('node:util');
 
 const execFileAsync = promisify(execFile);
+
+function resolvePythonBinary() {
+    const candidates = [
+        { command: 'python3', prefixArgs: [] },
+        { command: 'python', prefixArgs: [] },
+        ...(process.platform === 'win32' ? [{ command: 'py', prefixArgs: ['-3'] }] : [])
+    ];
+    for (const cand of candidates) {
+        const probe = spawnSync(cand.command, [...cand.prefixArgs, '--version'], {
+            encoding: 'utf8',
+            windowsHide: true
+        });
+        if (
+            !probe.error &&
+            probe.status === 0 &&
+            probe.status !== 9009 &&
+            /Python\s+3\./i.test(`${probe.stdout || ''} ${probe.stderr || ''}`)
+        ) {
+            return cand;
+        }
+    }
+    throw new Error('No working Python 3 interpreter found in PATH (tried python3, python, py -3)');
+}
 
 process.env.NODE_ENV = 'test';
 process.env.GITHUB_SYNC_ENABLED = 'false';
@@ -220,7 +243,9 @@ describe('CoreFeed v3.0 — Phase 4 Engineering, Decoupling & Reliability Tests'
         assert.equal(forkParsed.resolvedUrl, 'https://raw.githubusercontent.com/forkuser/MyCoreFeed/custom-snap/manifest.json');
         assert.equal(forkParsed.audioBase, 'https://raw.githubusercontent.com/forkuser/MyCoreFeed/custom-snap');
 
-        const { stdout: pyForkOut } = await execFileAsync('python3', [
+        const pyBin = resolvePythonBinary();
+        const { stdout: pyForkOut } = await execFileAsync(pyBin.command, [
+            ...pyBin.prefixArgs,
             '-c',
             `
 import importlib.util, json
@@ -242,7 +267,11 @@ print(json.dumps({"snapshot_base": mod.DEFAULT_GITHUB_SNAPSHOT_BASE}))
         assert.ok(html.includes(`<script type="module" src="/js/main.js?v=${pkg.version}"></script>`), 'index.ejs must load main.js as type="module"');
         assert.ok(html.includes('id="settingsForm"') && html.includes('role="dialog"') && html.includes('aria-labelledby="settingsModalTitle"'), '#settingsForm must have ARIA dialog attributes');
         assert.ok(html.includes('id="fullTextDialog"') && html.includes('aria-labelledby="fullTextTitle"'), '#fullTextDialog must have ARIA dialog attributes');
-        assert.ok(html.includes('hero-pause-btn') && html.includes('app.toggleHeroCarouselPause()'), 'SSR hero carousel must render explicit pause button');
+        assert.ok(
+            html.includes('hero-pause-btn') &&
+            (html.includes('data-action="toggle-hero-pause"') || html.includes('app.toggleHeroCarouselPause()')),
+            'SSR hero carousel must render explicit pause button'
+        );
 
         // All 6 ES modules are served cleanly over HTTP
         const expectedModules = [

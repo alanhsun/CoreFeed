@@ -1,5 +1,5 @@
 <%#
-  CoreFeed v2.0 · 全球要闻深度聚合主视图模板 (SSR + Hydration)
+  CoreFeed v3.0 · 全球要闻深度聚合主视图模板 (SSR + Hydration)
   Architecture: Plan 2B (Antigravity Client Compilation + GitHub ag-snapshot Sync Hub)
   Design System: design-taste-frontend v2.5.1 (Swiss Editorial Masthead & 12-Column Asymmetric Bento Grid)
 %>
@@ -16,6 +16,7 @@
     <link rel="stylesheet" href="/css/utilities.css?v=<%= assetVersion %>">
     <link rel="stylesheet" href="/css/icons.css?v=<%= assetVersion %>">
     <link rel="stylesheet" href="/css/style.css?v=<%= assetVersion %>">
+    <script src="/js/theme-init.js?v=<%= assetVersion %>"></script>
 </head>
 <body class="antialiased">
     <div class="kami-page">
@@ -83,16 +84,16 @@
                 </div>
 
                 <div class="kami-masthead-actions">
-                    <button id="syncGithubBtn" type="button" onclick="app.syncFromGitHub()" class="btn-primary" title="从 GitHub 同步最新一期全球要闻与综述">
-                        <i id="syncGithubBtnIcon" class="fa-solid fa-rotate text-xs"></i>
+                    <button id="syncGithubBtn" type="button" data-action="sync-github" class="btn-primary" title="从 GitHub 同步最新一期全球要闻与综述">
+                        <i id="syncGithubBtnIcon" class="fa-solid fa-rotate text-xs" aria-hidden="true"></i>
                         <span id="syncGithubBtnText">同步最新</span>
                     </button>
-                    <button id="btnSettings" type="button" onclick="app.openSettingsModal()" class="btn-ghost" title="系统设置">
-                        <i class="fa-solid fa-sliders text-xs"></i>
+                    <button id="btnSettings" type="button" data-action="open-settings" class="btn-ghost" title="系统设置">
+                        <i class="fa-solid fa-sliders text-xs" aria-hidden="true"></i>
                         <span>设置</span>
                     </button>
-                    <button id="btnThemeToggle" type="button" onclick="app.toggleTheme()" class="btn-ghost btn-icon-only" title="切换浅色/深色模式" aria-label="切换浅色/深色模式">
-                        <i id="themeIcon" class="fa-solid fa-moon text-xs"></i>
+                    <button id="btnThemeToggle" type="button" data-action="toggle-theme" class="btn-ghost btn-icon-only" title="切换浅色/深色模式" aria-label="切换浅色/深色模式">
+                        <i id="themeIcon" class="fa-solid fa-moon text-xs" aria-hidden="true"></i>
                     </button>
                 </div>
             </div>
@@ -140,7 +141,8 @@
                     <div id="broadcastTrackSwitcher" class="broadcast-track-group" role="group" aria-label="切换播报频道">
                         <button id="btnTrack-news"
                                 type="button"
-                                onclick="app.selectBroadcastTrack('news')"
+                                data-action="select-track"
+                                data-track="news"
                                 aria-pressed="<%= ssrDefaultTrackKey === 'news' ? 'true' : 'false' %>"
                                 <%= ssrAudioTracks.news ? '' : 'aria-disabled="true"' %>
                                 class="broadcast-track-pill <%= ssrAudioTracks.news ? '' : 'hidden' %>">
@@ -149,7 +151,8 @@
                         </button>
                         <button id="btnTrack-pulse"
                                 type="button"
-                                onclick="app.selectBroadcastTrack('pulse')"
+                                data-action="select-track"
+                                data-track="pulse"
                                 aria-pressed="<%= ssrDefaultTrackKey === 'pulse' ? 'true' : 'false' %>"
                                 <%= ssrAudioTracks.pulse ? '' : 'aria-disabled="true"' %>
                                 class="broadcast-track-pill <%= ssrAudioTracks.pulse ? '' : 'hidden' %>">
@@ -162,7 +165,7 @@
                 <div class="broadcast-main-row">
                     <button id="btnBroadcastPlay"
                             type="button"
-                            onclick="app.toggleBroadcastPlay()"
+                            data-action="toggle-broadcast-play"
                             class="broadcast-play-btn"
                             aria-label="播放本期语音播报"
                             title="播放 / 暂停">
@@ -205,7 +208,8 @@
                         <div class="broadcast-toolbar-group" role="group" aria-label="快进与倍速">
                             <button id="btnBroadcastRewind"
                                     type="button"
-                                    onclick="app.seekBroadcastRelative(-15)"
+                                    data-action="seek-broadcast"
+                                    data-delta="-15"
                                     class="broadcast-ctrl-btn"
                                     aria-label="快退 15 秒"
                                     title="快退 15 秒">
@@ -214,7 +218,8 @@
                             </button>
                             <button id="btnBroadcastForward"
                                     type="button"
-                                    onclick="app.seekBroadcastRelative(15)"
+                                    data-action="seek-broadcast"
+                                    data-delta="15"
                                     class="broadcast-ctrl-btn"
                                     aria-label="快进 15 秒"
                                     title="快进 15 秒">
@@ -223,13 +228,13 @@
                             </button>
                             <button id="btnBroadcastSpeed"
                                     type="button"
-                                    onclick="app.cycleBroadcastSpeed()"
+                                    data-action="cycle-broadcast-speed"
                                     class="broadcast-ctrl-btn broadcast-speed-btn tabular-nums"
                                     aria-label="切换播放倍速，当前 1.0 倍速"
                                     title="切换播放倍速">1.0×</button>
                             <button id="btnBroadcastMute"
                                     type="button"
-                                    onclick="app.toggleBroadcastMute()"
+                                    data-action="toggle-broadcast-mute"
                                     aria-pressed="false"
                                     class="broadcast-ctrl-btn"
                                     aria-label="静音"
@@ -253,8 +258,8 @@
                     <% if (ssrActiveAudioTrack && Array.isArray(ssrActiveAudioTrack.chapters)) { %>
                         <% ssrActiveAudioTrack.chapters.forEach(function(ch, chIdx) { %>
                             <button type="button"
+                                    data-action="seek-chapter"
                                     data-chapter-idx="<%= chIdx %>"
-                                    onclick="app.seekBroadcastToChapter(<%= chIdx %>)"
                                     class="broadcast-chapter-chip"
                                     <%= chIdx === 0 ? 'aria-current="step"' : '' %>>
                                 <span class="broadcast-chapter-num tabular-nums"><%= String(ch.index || (chIdx + 1)).padStart(2, '0') %></span>
@@ -278,7 +283,7 @@
                             <% ssrActiveAudioTrack.chapters.forEach(function(ch, chIdx) { %>
                                 <div class="broadcast-script-turn">
                                     <div class="broadcast-script-head">
-                                        <button type="button" onclick="app.seekBroadcastToChapter(<%= chIdx %>)" class="broadcast-script-seek tabular-nums">
+                                        <button type="button" data-action="seek-chapter" data-chapter-idx="<%= chIdx %>" class="broadcast-script-seek tabular-nums">
                                             <%= formatAudioClockSSR(ch.startSec) %>
                                         </button>
                                         <strong class="broadcast-script-speaker"><%= ch.speakerLabel || ch.speaker %></strong>
@@ -294,49 +299,48 @@
             <p id="broadcastLiveStatus" role="status" class="visually-hidden"></p>
             <div class="kami-tabs-bar">
                 <div class="kami-tabs-list" role="tablist" focusgroup="tablist nomemory" aria-label="内容板块切换">
-                    <button id="tabBtn-feed" type="button" role="tab" aria-selected="true" focusgroupstart onclick="app.switchTab('feed')" class="tab-btn active">
+                    <button id="tabBtn-feed" type="button" role="tab" aria-selected="true" focusgroupstart data-action="switch-tab" data-tab="feed" class="tab-btn active">
                         <i class="fa-regular fa-newspaper mr-1.5" aria-hidden="true"></i><span id="tabNews">全球要闻</span>
                     </button>
-                    <button id="tabBtn-summary" type="button" role="tab" aria-selected="false" onclick="app.switchTab('summary')" class="tab-btn">
+                    <button id="tabBtn-summary" type="button" role="tab" aria-selected="false" data-action="switch-tab" data-tab="summary" class="tab-btn">
                         <i class="fa-regular fa-compass mr-1.5" aria-hidden="true"></i><span id="tabSummary">今日综述</span>
                     </button>
-                    <button id="tabBtn-pulse" type="button" role="tab" aria-selected="false" onclick="app.switchTab('pulse')" class="tab-btn">
-                        <i class="fa-regular fa-comments mr-1.5" aria-hidden="true"></i><span id="tabPulse">欧美社媒</span><% if (ssrActivePulse && Array.isArray(ssrActivePulse.clusters)) { %><span id="tabPulseCount" class="tab-count-pill tabular-nums"><%= ssrActivePulse.clusters.length %></span><% } else { %><span id="tabPulseCount" class="tab-count-pill tabular-nums hidden"></span><% } %>
+                    <button id="tabBtn-pulse" type="button" role="tab" aria-selected="false" data-action="switch-tab" data-tab="pulse" class="tab-btn">
+                        <i class="fa-regular fa-comments mr-1.5" aria-hidden="true"></i><span id="tabPulse">欧美社媒</span><% if (ssrActivePulse) { const activePulseClusterCount = Array.isArray(ssrActivePulse.clusters) ? ssrActivePulse.clusters.length : (Number(ssrActivePulse.clusterCount) || 0); %><span id="tabPulseCount" class="tab-count-pill tabular-nums"><%= activePulseClusterCount %></span><% } else { %><span id="tabPulseCount" class="tab-count-pill tabular-nums hidden"></span><% } %>
                     </button>
                 </div>
 
                 <div id="feedSearchWrapper" class="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
-                    <select id="sourceFilterSelect" onchange="app.applyFilters()" aria-label="按媒体来源筛选" class="kami-input text-xs sm:text-sm py-2 px-3 cursor-pointer">
+                    <select id="sourceFilterSelect" aria-label="按媒体来源筛选" class="kami-input text-xs sm:text-sm py-2 px-3 cursor-pointer">
                         <option value="全部">全部媒体来源</option>
                     </select>
                     <div id="searchInput" class="taste-search-box flex-1 sm:w-72">
                         <input id="localFilterInput" type="text" aria-label="搜索新闻关键词" placeholder="搜索中文标题、摘要或外媒关键词..."
-                            oninput="app.applyFilters()"
                             class="kami-input w-full text-xs sm:text-sm py-2 pl-3.5 pr-8">
-                        <button id="btnClearSearch" type="button" onclick="app.clearSearch()" class="taste-search-clear hidden" title="清空搜索" aria-label="清空搜索">
+                        <button id="btnClearSearch" type="button" data-action="clear-search" class="taste-search-clear hidden" title="清空搜索" aria-label="清空搜索">
                             <i class="fa-solid fa-xmark text-xs" aria-hidden="true"></i>
                         </button>
                     </div>
                 </div>
 
                 <div id="pulseToolbarWrapper" class="hidden flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
-                    <select id="pulseIssueSelect" onchange="app.selectPulseIssue(this.value)" aria-label="切换欧美社媒热议期次" class="kami-input text-xs sm:text-sm py-2 px-3 cursor-pointer tabular-nums">
+                    <select id="pulseIssueSelect" aria-label="切换欧美社媒热议期次" class="kami-input text-xs sm:text-sm py-2 px-3 cursor-pointer tabular-nums">
                         <% if (ssrPulseIssues.length === 0) { %>
                             <option value="">暂无已同步期次</option>
                         <% } else { %>
                             <% ssrPulseIssues.forEach(function(iss) {
                                 const issModeLabel = iss.mode === 'topic' ? ('专题 · ' + (iss.slug || '深挖')) : '全量日报';
                                 const issSelected = ssrActivePulse && iss.key === ssrActivePulse.key;
+                                const issClusterCount = Array.isArray(iss.clusters) ? iss.clusters.length : (Number(iss.clusterCount) || 0);
                             %>
-                            <option value="<%= iss.key %>" <%= issSelected ? 'selected' : '' %>><%= iss.date %> · <%= issModeLabel %> (<%= (iss.clusters || []).length %> 簇)</option>
+                            <option value="<%= iss.key %>" <%= issSelected ? 'selected' : '' %>><%= iss.date %> · <%= issModeLabel %> (<%= issClusterCount %> 簇)</option>
                             <% }); %>
                         <% } %>
                     </select>
                     <div class="taste-search-box flex-1 sm:w-72">
                         <input id="pulseSearchInput" type="text" aria-label="搜索社媒议题与神评" placeholder="搜索欧美议题、阵营、神评或社区..."
-                            oninput="app.applyPulseFilters()"
                             class="kami-input w-full text-xs sm:text-sm py-2 pl-3.5 pr-8">
-                        <button id="btnClearPulseSearch" type="button" onclick="app.clearPulseSearch()" class="taste-search-clear hidden" title="清空社媒搜索" aria-label="清空社媒搜索">
+                        <button id="btnClearPulseSearch" type="button" data-action="clear-pulse-search" class="taste-search-clear hidden" title="清空社媒搜索" aria-label="清空社媒搜索">
                             <i class="fa-solid fa-xmark text-xs" aria-hidden="true"></i>
                         </button>
                     </div>
@@ -366,9 +370,7 @@
                             <section id="heroCarousel"
                                      class="news-card news-card--lead hero-carousel bento-span-12"
                                      aria-roledescription="carousel"
-                                     aria-label="重点要闻轮播"
-                                     onmouseenter="app.pauseHeroCarousel()"
-                                     onmouseleave="app.resumeHeroCarousel()">
+                                     aria-label="重点要闻轮播">
                                 <div class="hero-carousel-track">
                                     <% ssrHeroItems.forEach(function(item, slideIdx) {
                                         const indexNum = String(slideIdx + 1).padStart(2, '0');
@@ -391,7 +393,7 @@
                                     %>
                                     <article class="hero-carousel-slide <%= slideIdx === 0 ? 'is-active' : '' %>"
                                              data-slide-index="<%= slideIdx %>"
-                                             aria-hidden="<%= slideIdx === 0 ? 'false' : 'true' %>">
+                                             aria-hidden="<%= slideIdx === 0 ? 'false' : 'true' %>"<%- slideIdx === 0 ? '' : ' inert' %>>
                                         <div class="hero-slide-top">
                                             <div class="card-meta-header">
                                                 <div class="card-meta-left">
@@ -403,14 +405,14 @@
                                                     <span class="card-taxonomy-pill"><%= metaBadgeText %></span>
                                                     <% if (ssrHeroItems.length > 1) { %>
                                                         <div class="hero-step-controls" role="group" aria-label="切换重点要闻">
-                                                            <button type="button" class="hero-step-btn" onclick="app.prevHeroSlide()" aria-label="上一条要闻" title="上一条要闻">
+                                                            <button type="button" class="hero-step-btn" data-action="prev-hero-slide" aria-label="上一条要闻" title="上一条要闻">
                                                                 <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
                                                             </button>
                                                             <span class="hero-step-counter tabular-nums"><%= slideIdx + 1 %> / <%= ssrHeroItems.length %></span>
-                                                            <button type="button" class="hero-step-btn" onclick="app.nextHeroSlide()" aria-label="下一条要闻" title="下一条要闻">
+                                                            <button type="button" class="hero-step-btn" data-action="next-hero-slide" aria-label="下一条要闻" title="下一条要闻">
                                                                 <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
                                                             </button>
-                                                            <button type="button" class="hero-step-btn hero-pause-btn" onclick="app.toggleHeroCarouselPause()" aria-pressed="false" aria-label="暂停自动轮播" title="暂停自动轮播">
+                                                            <button type="button" class="hero-step-btn hero-pause-btn" data-action="toggle-hero-pause" aria-pressed="false" aria-label="暂停自动轮播" title="暂停自动轮播">
                                                                 <i class="fa-solid fa-pause" aria-hidden="true"></i>
                                                             </button>
                                                         </div>
@@ -419,8 +421,6 @@
                                             </div>
 
                                             <div class="lead-bento-inner has-media card-body-trigger"
-                                                 role="button"
-                                                 tabindex="0"
                                                  title="点击查看原文全文中文翻译"
                                                  data-card-url="<%= item.url || '' %>">
                                                 <div class="card-cover block <%= imageUrl ? '' : 'is-fallback' %>" data-cat="<%= category %>">
@@ -428,10 +428,11 @@
                                                         <img src="<%= displayImgSrc %>"
                                                              data-raw-src="<%= imageUrl %>"
                                                              alt="<%= title %>"
-                                                             loading="lazy"
+                                                             loading="<%= slideIdx === 0 ? 'eager' : 'lazy' %>"
+                                                             <%- slideIdx === 0 ? 'fetchpriority="high"' : '' %>
+                                                             decoding="async"
                                                              referrerpolicy="no-referrer"
-                                                             class="card-cover-img"
-                                                             onerror="if(!this.dataset.retried && this.dataset.rawSrc && this.src !== this.dataset.rawSrc){this.dataset.retried='1';this.src=this.dataset.rawSrc;}else{this.parentElement.classList.add('is-fallback');this.remove();}" />
+                                                             class="card-cover-img" />
                                                     <% } %>
                                                     <div class="card-cover-fallback">
                                                         <div class="fallback-plate-top">
@@ -458,7 +459,7 @@
 
                                                     <div>
                                                         <h3 class="card-title">
-                                                            <span class="card-title-link"><%= title %></span>
+                                                            <button type="button" class="card-title-trigger" data-action="open-article" data-card-url="<%= item.url || '' %>"><%= title %></button>
                                                         </h3>
                                                         <% if (originalTitle) { %>
                                                             <p class="card-subtitle-en line-clamp-2" title="<%= originalTitle %>"><%= originalTitle %></p>
@@ -504,8 +505,8 @@
                                         <button type="button"
                                                 role="tab"
                                                 aria-selected="<%= hIdx === 0 ? 'true' : 'false' %>"
+                                                data-action="go-hero-slide"
                                                 data-dock-index="<%= hIdx %>"
-                                                onclick="app.goToHeroSlide(<%= hIdx %>)"
                                                 class="hero-dock-item <%= hIdx === 0 ? 'is-active' : '' %>">
                                             <div class="hero-dock-meta">
                                                 <span class="hero-dock-num"><%= hNum %></span>
@@ -551,8 +552,6 @@
                                     </div>
 
                                     <div class="lead-bento-inner card-body-trigger"
-                                         role="button"
-                                         tabindex="0"
                                          title="点击查看原文全文中文翻译"
                                          data-card-url="<%= item.url || '' %>">
                                         <div class="card-cover block <%= imageUrl ? '' : 'is-fallback' %>" data-cat="<%= category %>">
@@ -561,9 +560,9 @@
                                                      data-raw-src="<%= imageUrl %>"
                                                      alt="<%= title %>"
                                                      loading="lazy"
+                                                     decoding="async"
                                                      referrerpolicy="no-referrer"
-                                                     class="card-cover-img"
-                                                     onerror="if(!this.dataset.retried && this.dataset.rawSrc && this.src !== this.dataset.rawSrc){this.dataset.retried='1';this.src=this.dataset.rawSrc;}else{this.parentElement.classList.add('is-fallback');this.remove();}" />
+                                                     class="card-cover-img" />
                                             <% } %>
                                             <div class="card-cover-fallback">
                                                 <div class="fallback-plate-top">
@@ -590,7 +589,7 @@
 
                                             <div>
                                                 <h3 class="card-title">
-                                                    <span class="card-title-link"><%= title %></span>
+                                                    <button type="button" class="card-title-trigger" data-action="open-article" data-card-url="<%= item.url || '' %>"><%= title %></button>
                                                 </h3>
                                                 <% if (originalTitle) { %>
                                                     <p class="card-subtitle-en line-clamp-2" title="<%= originalTitle %>"><%= originalTitle %></p>
@@ -626,7 +625,7 @@
                     </div>
 
                     <div id="loadMoreContainer" class="text-center pt-4 hidden">
-                        <button type="button" onclick="app.loadMoreNews()" class="btn-ghost">
+                        <button type="button" data-action="load-more-news" class="btn-ghost">
                             <span>加载更多要闻</span>
                         </button>
                     </div>
@@ -651,7 +650,9 @@
                             </div>
                             <button id="btnSummaryListenQuick"
                                     type="button"
-                                    onclick="app.playBroadcastTrack('news', 1)"
+                                    data-action="play-broadcast-track"
+                                    data-track="news"
+                                    data-chapter-idx="1"
                                     class="btn-ghost flex-shrink-0 <%= (ssrAudioTracks && ssrAudioTracks.news) ? '' : 'hidden' %>">
                                 <i class="fa-solid fa-headphones text-xs" aria-hidden="true"></i>
                                 <span>收听深度综述播报</span>
@@ -683,7 +684,7 @@
                         <article class="kami-card pulse-lead-sheet">
                             <div class="pulse-lead-eyebrow">
                                 <span><%= ssrActivePulse.date %> · <%= ssrActivePulse.mode === 'topic' ? ('特定议题深挖 · ' + (ssrActivePulse.slug || '')) : '过去 24 小时欧美三平台全量舆情' %></span>
-                                <span>共 <%= (ssrActivePulse.clusters || []).length %> 个核心议题簇 · X / Threads / Reddit</span>
+                                <span>共 <%= Array.isArray(ssrActivePulse.clusters) ? ssrActivePulse.clusters.length : (Number(ssrActivePulse.clusterCount) || 0) %> 个核心议题簇 · X / Threads / Reddit</span>
                             </div>
                             <h2 class="pulse-lead-headline"><%= ssrActivePulse.headline %></h2>
                             <% if (ssrActivePulse.executive_summary && ssrActivePulse.executive_summary.overview) { %>
@@ -697,7 +698,7 @@
         </main>
     </div>
 
-    <div id="fullTextModal" class="fixed inset-0 z-50 hidden kami-modal-backdrop flex items-center justify-center p-3 sm:p-5" onclick="if(event.target===this) app.closeFullTextModal()">
+    <div id="fullTextModal" class="fixed inset-0 z-50 hidden kami-modal-backdrop flex items-center justify-center p-3 sm:p-5">
         <div id="fullTextDialog" class="kami-modal-surface fulltext-modal-surface w-full flex flex-col overflow-hidden" role="dialog" aria-modal="true" aria-labelledby="fullTextTitle">
             <div class="fulltext-modal-topbar">
                 <div class="fulltext-topbar-meta min-w-0">
@@ -705,11 +706,11 @@
                 </div>
                 <div class="fulltext-topbar-actions">
                     <div class="fulltext-size-switch" role="group" aria-label="正文字号调节">
-                        <button type="button" id="btnReaderSizeStd" onclick="app.setReaderFontSize('standard')" class="fulltext-size-btn is-active">标准</button>
-                        <button type="button" id="btnReaderSizeLg" onclick="app.setReaderFontSize('large')" class="fulltext-size-btn">大字</button>
+                        <button type="button" id="btnReaderSizeStd" data-action="set-reader-size" data-size="standard" class="fulltext-size-btn is-active">标准</button>
+                        <button type="button" id="btnReaderSizeLg" data-action="set-reader-size" data-size="large" class="fulltext-size-btn">大字</button>
                     </div>
-                    <button type="button" id="btnCloseFullText" onclick="app.closeFullTextModal()" class="btn-ghost btn-icon-only flex-shrink-0" aria-label="关闭全文译文">
-                        <i class="fa-solid fa-xmark text-sm"></i>
+                    <button type="button" id="btnCloseFullText" data-action="close-fulltext" class="btn-ghost btn-icon-only flex-shrink-0" aria-label="关闭全文译文">
+                        <i class="fa-solid fa-xmark text-sm" aria-hidden="true"></i>
                     </button>
                 </div>
             </div>
@@ -732,18 +733,18 @@
                         <span>查看外媒原文</span>
                         <span aria-hidden="true">↗</span>
                     </a>
-                    <button type="button" onclick="app.closeFullTextModal()" class="btn-ghost py-1.5 px-4 text-xs">关闭</button>
+                    <button type="button" data-action="close-fulltext" class="btn-ghost py-1.5 px-4 text-xs">关闭</button>
                 </div>
             </div>
         </div>
     </div>
 
-    <div id="settingsModal" class="fixed inset-0 z-50 hidden kami-modal-backdrop flex items-center justify-center p-4" onclick="if(event.target===this) app.closeSettingsModal()">
-        <form id="settingsForm" class="kami-modal-surface max-w-lg w-full flex flex-col overflow-hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle" onsubmit="event.preventDefault(); app.saveSettings();">
+    <div id="settingsModal" class="fixed inset-0 z-50 hidden kami-modal-backdrop flex items-center justify-center p-4">
+        <form id="settingsForm" class="kami-modal-surface max-w-lg w-full flex flex-col overflow-hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
             <div class="px-6 py-5 flex items-center justify-between" style="border-bottom: 1px solid var(--border-hairline);">
                 <h3 id="settingsModalTitle" class="text-base font-bold" style="color: var(--text-primary); margin: 0;">系统设置</h3>
-                <button type="button" id="btnCloseSettings" onclick="app.closeSettingsModal()" class="btn-ghost btn-icon-only" aria-label="关闭设置">
-                    <i class="fa-solid fa-xmark text-sm"></i>
+                <button type="button" id="btnCloseSettings" data-action="close-settings" class="btn-ghost btn-icon-only" aria-label="关闭设置">
+                    <i class="fa-solid fa-xmark text-sm" aria-hidden="true"></i>
                 </button>
             </div>
 
@@ -779,29 +780,15 @@
             </div>
 
             <div class="px-6 py-4 flex items-center justify-end gap-2.5" style="border-top: 1px solid var(--border-hairline); background: var(--bg-subtle);">
-                <button type="button" id="btnCancelSettings" onclick="app.closeSettingsModal()" class="btn-ghost py-2 px-4 text-xs">取消</button>
+                <button type="button" id="btnCancelSettings" data-action="close-settings" class="btn-ghost py-2 px-4 text-xs">取消</button>
                 <button type="submit" id="btnSaveSettings" class="btn-primary py-2 px-5 text-xs">保存设置</button>
             </div>
         </form>
     </div>
 
-    <div id="toastContainer" class="fixed bottom-5 right-5 z-50 space-y-2 max-w-sm"></div>
+    <div id="toastContainer" class="fixed bottom-5 right-5 z-50 space-y-2 max-w-sm" role="status" aria-live="polite" aria-atomic="false"></div>
 
-    <script>
-        window.__INITIAL_STATE__ = {
-            news: <%- serializeForScript(news || []) %>,
-            totalNews: <%= Number(totalNews) || 0 %>,
-            displayedNews: <%= Number(displayedNews) || 0 %>,
-            lastUpdated: <%- serializeForScript(lastUpdated || null) %>,
-            lastPublishedBy: <%- serializeForScript((typeof lastPublishedBy !== 'undefined' && lastPublishedBy) || null) %>,
-            clientId: <%- serializeForScript((typeof clientId !== 'undefined' && clientId) || null) %>,
-            githubSync: <%- serializeForScript((typeof githubSync !== 'undefined' && githubSync) || null) %>,
-            schedule: <%- serializeForScript((typeof schedule !== 'undefined' && schedule) || null) %>,
-            summaryArticle: <%- serializeForScript(summaryArticle || null) %>,
-            socialPulse: <%- serializeForScript((typeof socialPulse !== 'undefined' && socialPulse) || null) %>,
-            audioBroadcast: <%- serializeForScript((typeof audioBroadcast !== 'undefined' && audioBroadcast) || null) %>
-        };
-    </script>
+    <script id="corefeed-initial-state" type="application/json"><%- serializeForScript({ news: news || [], totalNews: Number(totalNews) || 0, displayedNews: Number(displayedNews) || 0, lastUpdated: lastUpdated || null, lastPublishedBy: (typeof lastPublishedBy !== 'undefined' && lastPublishedBy) || null, clientId: (typeof clientId !== 'undefined' && clientId) || null, githubSync: (typeof githubSync !== 'undefined' && githubSync) || null, schedule: (typeof schedule !== 'undefined' && schedule) || null, summaryArticle: summaryArticle || null, socialPulse: (typeof socialPulse !== 'undefined' && socialPulse) || null, audioBroadcast: (typeof audioBroadcast !== 'undefined' && audioBroadcast) || null }) %></script>
     <script src="/socket.io/socket.io.js"></script>
     <script type="module" src="/js/main.js?v=<%= assetVersion %>"></script>
 </body>

@@ -114,8 +114,12 @@ upsert_env_key_to_file() {
     mkdir -p "$(dirname "$_target_env")"
     touch "$_target_env"
     _tmp_file="${_target_env}.tmp.$$"
-    awk -v k="$_key" -v v="$_val" '
-        BEGIN { found = 0 }
+    ENV_K="$_key" ENV_V="$_val" awk '
+        BEGIN {
+            k = ENVIRON["ENV_K"]
+            v = ENVIRON["ENV_V"]
+            found = 0
+        }
         $0 ~ "^[[:space:]]*(export[[:space:]]+)?" k "=" {
             print k "=\"" v "\""
             found = 1

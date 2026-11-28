@@ -139,9 +139,19 @@ export default [
     },
     {
         files: ['public/js/**/*.js'],
+        ignores: ['public/js/theme-init.js'],
         languageOptions: {
             ecmaVersion: 'latest',
             sourceType: 'module',
+            globals: BROWSER_GLOBALS
+        },
+        rules: SHARED_RULES
+    },
+    {
+        files: ['public/js/theme-init.js'],
+        languageOptions: {
+            ecmaVersion: 'latest',
+            sourceType: 'script',
             globals: BROWSER_GLOBALS
         },
         rules: SHARED_RULES

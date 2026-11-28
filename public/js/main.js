@@ -22,7 +22,7 @@ import { audioPlayerMethods } from './modules/audio_player.js';
 
 export class CoreFeedApp {
     constructor() {
-        const init = window.__INITIAL_STATE__ || {};
+        const init = this._readInitialState();
         this.news = Array.isArray(init.news) ? init.news : [];
         this.totalNews = init.totalNews || this.news.length;
         this.lastUpdated = init.lastUpdated || null;
@@ -35,7 +35,7 @@ export class CoreFeedApp {
         this.audioBroadcast = init.audioBroadcast || null;
         this.activeAudioTrack = init.audioBroadcast?.defaultTrack || (init.audioBroadcast?.tracks?.news ? 'news' : 'pulse');
         this.playbackSpeeds = [1.0, 1.25, 1.5, 0.9];
-        const savedSpeed = parseFloat(localStorage.getItem('corefeed_audio_speed') || '1.0');
+        const savedSpeed = parseFloat(this._safeStorageGet('corefeed_audio_speed') || '1.0');
         this.playbackSpeed = this.playbackSpeeds.includes(savedSpeed) ? savedSpeed : 1.0;
         this.isScrubbingAudio = false;
         this.pendingChapterStartSec = null;
@@ -52,7 +52,9 @@ export class CoreFeedApp {
         this.activeTab = 'feed';
         this.socket = null;
         this.currentFullTextUrl = null;
-        this.readerFontSize = localStorage.getItem('corefeed_reader_size') === 'large' ? 'large' : 'standard';
+        this.readerFontSize = this._safeStorageGet('corefeed_reader_size') === 'large' ? 'large' : 'standard';
+        this.feedSearchDebounceTimer = null;
+        this.pulseSearchDebounceTimer = null;
 
         // 轮播与弹窗无障碍状态
         this.heroSlideIndex = 0;
@@ -70,7 +72,7 @@ export class CoreFeedApp {
         this.initBroadcastPlayer();
         this.initSocket();
         this.renderFilters();
-        this.renderNewsGrid();
+        this.hydrateOrRenderNewsGrid();
         this.renderSocialPulse();
         this.renderBroadcastPlayer({ preservePlayback: true });
         this.renderStatusBar();
@@ -81,11 +83,74 @@ export class CoreFeedApp {
         this.statusPollTimer = setInterval(() => this.fetchStatus(), 60 * 1000);
     }
 
+    _readInitialState() {
+        let parsed = null;
+        if (typeof document !== 'undefined') {
+            const stateEl = document.getElementById('corefeed-initial-state');
+            if (stateEl && stateEl.textContent) {
+                try {
+                    const obj = JSON.parse(stateEl.textContent);
+                    if (obj && typeof obj === 'object') {
+                        parsed = obj;
+                    }
+                } catch (_) {
+                    parsed = null;
+                }
+            }
+        }
+        const init = parsed || (typeof window !== 'undefined' && window.__INITIAL_STATE__) || {};
+        if (typeof window !== 'undefined') {
+            window.__INITIAL_STATE__ = init;
+        }
+        return init;
+    }
+
+    _safeStorageGet(key) {
+        try {
+            return localStorage.getItem(key);
+        } catch (_) {
+            return null;
+        }
+    }
+
+    _safeStorageSet(key, val) {
+        try {
+            localStorage.setItem(key, val);
+        } catch (_) {}
+    }
+
+    hydrateOrRenderNewsGrid() {
+        const grid = document.getElementById('newsGrid');
+        const hasSsrGrid = Boolean(
+            this.news.length > 0 &&
+            grid &&
+            grid.querySelector('.hero-carousel, .news-card')
+        );
+        if (hasSsrGrid) {
+            this.heroSlideCount = Math.min(3, this.news.length);
+            this.heroSlideIndex = 0;
+            const loadMoreBtn = document.getElementById('loadMoreContainer');
+            if (loadMoreBtn) {
+                loadMoreBtn.classList.toggle('hidden', this.news.length >= this.totalNews);
+            }
+            this.startHeroCarousel();
+        } else {
+            this.renderNewsGrid();
+        }
+    }
+
     // ==================== 1. 主题、快捷键、事件委托与输出净化 ====================
     initTheme() {
-        const saved = localStorage.getItem('corefeed_theme');
-        if (saved === 'dark') {
+        const saved = this._safeStorageGet('corefeed_theme');
+        const prefersDark = Boolean(
+            typeof window !== 'undefined' &&
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches
+        );
+        if (saved === 'dark' || (!saved && prefersDark)) {
             document.documentElement.classList.add('dark');
+        } else if (saved === 'light') {
+            document.documentElement.classList.remove('dark');
         }
         this.updateThemeIcon();
     }
@@ -93,7 +158,7 @@ export class CoreFeedApp {
     toggleTheme() {
         document.documentElement.classList.toggle('dark');
         const isDark = document.documentElement.classList.contains('dark');
-        localStorage.setItem('corefeed_theme', isDark ? 'dark' : 'light');
+        this._safeStorageSet('corefeed_theme', isDark ? 'dark' : 'light');
         this.updateThemeIcon();
     }
 
@@ -113,10 +178,150 @@ export class CoreFeedApp {
         });
     }
 
+    handleCardImageError(img) {
+        if (!img || img.tagName !== 'IMG' || !img.classList?.contains('card-cover-img')) return;
+        const rawSrc = img.dataset ? img.dataset.rawSrc : '';
+        const safeRaw = this.safeAssetUrl(rawSrc, '');
+        if (!img.dataset.retried && safeRaw && img.src !== safeRaw && img.getAttribute('src') !== safeRaw) {
+            img.dataset.retried = '1';
+            img.src = safeRaw;
+            return;
+        }
+        const cover = img.closest('.card-cover');
+        if (cover) {
+            cover.classList.add('is-fallback');
+        }
+        img.remove();
+    }
+
+    bindDebouncedSearchInput(inputEl, clearBtnId, onFilter, timerKey, delayMs = 180) {
+        if (!inputEl) return;
+        let isComposing = false;
+
+        const syncClearBtn = () => {
+            const clearBtn = document.getElementById(clearBtnId);
+            if (clearBtn) {
+                clearBtn.classList.toggle('hidden', !inputEl.value.trim());
+            }
+        };
+
+        const scheduleFilter = () => {
+            if (this[timerKey]) {
+                clearTimeout(this[timerKey]);
+            }
+            this[timerKey] = setTimeout(() => {
+                this[timerKey] = null;
+                onFilter();
+            }, delayMs);
+        };
+
+        inputEl.addEventListener('compositionstart', () => {
+            isComposing = true;
+            if (this[timerKey]) {
+                clearTimeout(this[timerKey]);
+                this[timerKey] = null;
+            }
+        });
+
+        inputEl.addEventListener('compositionend', () => {
+            isComposing = false;
+            syncClearBtn();
+            scheduleFilter();
+        });
+
+        inputEl.addEventListener('input', (event) => {
+            syncClearBtn();
+            if (isComposing || (event && event.isComposing)) return;
+            scheduleFilter();
+        });
+    }
+
     initDelegatedInteractions() {
         document.addEventListener('click', (event) => {
             const target = event.target;
             if (!target || typeof target.closest !== 'function') return;
+
+            const actionEl = target.closest('[data-action]');
+            if (actionEl) {
+                switch (actionEl.dataset.action) {
+                    case 'sync-github':
+                        this.syncFromGitHub();
+                        return;
+                    case 'open-settings':
+                        this.openSettingsModal();
+                        return;
+                    case 'toggle-theme':
+                        this.toggleTheme();
+                        return;
+                    case 'select-track':
+                        this.selectBroadcastTrack(actionEl.dataset.track || 'news');
+                        return;
+                    case 'toggle-broadcast-play':
+                        this.toggleBroadcastPlay();
+                        return;
+                    case 'seek-broadcast':
+                        this.seekBroadcastRelative(Number(actionEl.dataset.delta || 0));
+                        return;
+                    case 'cycle-broadcast-speed':
+                        this.cycleBroadcastSpeed();
+                        return;
+                    case 'toggle-broadcast-mute':
+                        this.toggleBroadcastMute();
+                        return;
+                    case 'seek-chapter':
+                        this.seekBroadcastToChapter(Number(actionEl.dataset.chapterIdx || 0));
+                        return;
+                    case 'play-broadcast-track':
+                        this.playBroadcastTrack(
+                            actionEl.dataset.track || 'news',
+                            Number(actionEl.dataset.chapterIdx || 0)
+                        );
+                        return;
+                    case 'switch-tab':
+                        this.switchTab(actionEl.dataset.tab || 'feed');
+                        return;
+                    case 'clear-search':
+                        this.clearSearch();
+                        return;
+                    case 'clear-pulse-search':
+                        this.clearPulseSearch();
+                        return;
+                    case 'prev-hero-slide':
+                        this.prevHeroSlide();
+                        return;
+                    case 'next-hero-slide':
+                        this.nextHeroSlide();
+                        return;
+                    case 'toggle-hero-pause':
+                        this.toggleHeroCarouselPause();
+                        return;
+                    case 'go-hero-slide':
+                        this.goToHeroSlide(Number(actionEl.dataset.dockIndex || 0));
+                        return;
+                    case 'open-article': {
+                        const cardUrl = actionEl.dataset.cardUrl || '';
+                        if (cardUrl) this.openFullTextModal(cardUrl);
+                        return;
+                    }
+                    case 'load-more-news':
+                        this.loadMoreNews();
+                        return;
+                    case 'set-reader-size':
+                        this.setReaderFontSize(actionEl.dataset.size || 'standard');
+                        return;
+                    case 'close-fulltext':
+                        this.closeFullTextModal();
+                        return;
+                    case 'close-settings':
+                        this.closeSettingsModal();
+                        return;
+                    case 'sync-modal-snapshot':
+                        this.syncSnapshotForModal();
+                        return;
+                    default:
+                        break;
+                }
+            }
 
             const regionBtn = target.closest('[data-filter-region]');
             if (regionBtn) {
@@ -154,23 +359,82 @@ export class CoreFeedApp {
             }
         });
 
-        document.addEventListener('keydown', (event) => {
-            if (event.key !== 'Enter' && event.key !== ' ') return;
+        document.addEventListener('error', (event) => {
             const target = event.target;
-            if (!target || typeof target.closest !== 'function') return;
-            if (target.closest('a, button, input, select, textarea')) return;
-            const cardTrigger = target.closest('.card-body-trigger[data-card-url]');
-            if (cardTrigger) {
-                event.preventDefault();
-                this.handleCardBodyClick(event, cardTrigger.dataset.cardUrl || '', true);
+            if (target && target.tagName === 'IMG' && target.classList?.contains('card-cover-img')) {
+                this.handleCardImageError(target);
+            }
+        }, true);
+
+        document.querySelectorAll('img.card-cover-img[data-raw-src]').forEach((img) => {
+            if (img.getAttribute('src') && img.complete && img.naturalWidth === 0) {
+                this.handleCardImageError(img);
             }
         });
+
+        const fullTextModal = document.getElementById('fullTextModal');
+        if (fullTextModal) {
+            fullTextModal.addEventListener('click', (event) => {
+                if (event.target === fullTextModal) {
+                    this.closeFullTextModal();
+                }
+            });
+        }
+
+        const settingsModal = document.getElementById('settingsModal');
+        if (settingsModal) {
+            settingsModal.addEventListener('click', (event) => {
+                if (event.target === settingsModal) {
+                    this.closeSettingsModal();
+                }
+            });
+        }
+
+        const settingsForm = document.getElementById('settingsForm');
+        if (settingsForm) {
+            settingsForm.addEventListener('submit', (event) => {
+                event.preventDefault();
+                this.saveSettings();
+            });
+        }
+
+        const sourceFilterSelect = document.getElementById('sourceFilterSelect');
+        if (sourceFilterSelect) {
+            sourceFilterSelect.addEventListener('change', () => {
+                this.applyFilters();
+            });
+        }
+
+        const pulseIssueSelect = document.getElementById('pulseIssueSelect');
+        if (pulseIssueSelect) {
+            pulseIssueSelect.addEventListener('change', (event) => {
+                this.selectPulseIssue(event.target.value);
+            });
+        }
+
+        this.bindDebouncedSearchInput(
+            document.getElementById('localFilterInput'),
+            'btnClearSearch',
+            () => this.applyFilters(),
+            'feedSearchDebounceTimer',
+            180
+        );
+
+        this.bindDebouncedSearchInput(
+            document.getElementById('pulseSearchInput'),
+            'btnClearPulseSearch',
+            () => this.applyPulseFilters(),
+            'pulseSearchDebounceTimer',
+            180
+        );
     }
 
     toast(message, type = 'info') {
         const container = document.getElementById('toast') || document.getElementById('toastContainer');
         if (!container) return;
 
+        const validTypes = ['info', 'success', 'warning', 'error'];
+        const safeType = validTypes.includes(type) ? type : 'info';
         const icons = {
             info: 'fa-circle-info',
             success: 'fa-circle-check',
@@ -179,16 +443,15 @@ export class CoreFeedApp {
         };
 
         const el = document.createElement('div');
-        el.className = 'flex items-center gap-2.5 px-4 py-3 rounded-md text-xs sm:text-sm transition-all';
-        el.style.background = type === 'error' ? 'var(--text-primary)' : 'var(--accent)';
-        el.style.color = '#FFFFFF';
-        el.style.border = '1px solid var(--border-strong)';
-        el.style.boxShadow = 'var(--shadow-elevated)';
-        el.innerHTML = `<i class="fa-solid ${icons[type] || icons.info}"></i><span>${this.escapeHtml(message)}</span>`;
+        el.className = `toast-item toast-${safeType}`;
+        if (safeType === 'error') {
+            el.setAttribute('role', 'alert');
+        }
+        el.innerHTML = `<i class="fa-solid ${icons[safeType]}" aria-hidden="true"></i><span>${this.escapeHtml(message)}</span>`;
         container.appendChild(el);
 
         setTimeout(() => {
-            el.style.opacity = '0';
+            el.classList.add('is-leaving');
             setTimeout(() => el.remove(), 300);
         }, 4200);
     }
@@ -479,6 +742,10 @@ export class CoreFeedApp {
     }
 
     clearSearch() {
+        if (this.feedSearchDebounceTimer) {
+            clearTimeout(this.feedSearchDebounceTimer);
+            this.feedSearchDebounceTimer = null;
+        }
         const inputEl = document.getElementById('localFilterInput');
         if (inputEl) {
             inputEl.value = '';
@@ -572,6 +839,7 @@ export class CoreFeedApp {
         const isRemoteHttp = /^https?:\/\//i.test(imageUrl);
         const displayImgSrc = isRemoteHttp ? `/api/image-proxy?url=${encodeURIComponent(imageUrl)}` : imageUrl;
         const safeItemUrl = this.safeHttpUrl(item.url, '#');
+        const escapedCardUrl = this.escapeHtml(item.url || '');
 
         return `
             <article class="news-card news-card--compact bento-span-4">
@@ -586,19 +854,17 @@ export class CoreFeedApp {
                     </div>
 
                     <div class="lead-bento-inner card-body-trigger"
-                         role="button"
-                         tabindex="0"
                          title="点击查看原文全文中文翻译"
-                         data-card-url="${this.escapeHtml(item.url || '')}">
+                         data-card-url="${escapedCardUrl}">
                         <div class="card-cover block ${imageUrl ? '' : 'is-fallback'}" data-cat="${this.escapeHtml(category)}">
                             ${imageUrl ? `
                                 <img src="${this.escapeHtml(displayImgSrc)}"
                                      data-raw-src="${this.escapeHtml(imageUrl)}"
                                      alt="${this.escapeHtml(title)}"
                                      loading="lazy"
+                                     decoding="async"
                                      referrerpolicy="no-referrer"
-                                     class="card-cover-img"
-                                     onerror="if(!this.dataset.retried && this.dataset.rawSrc && this.src !== this.dataset.rawSrc){this.dataset.retried='1';this.src=this.dataset.rawSrc;}else{this.parentElement.classList.add('is-fallback');this.remove();}" />
+                                     class="card-cover-img" />
                             ` : ''}
                             <div class="card-cover-fallback">
                                 <div class="fallback-plate-top">
@@ -629,7 +895,7 @@ export class CoreFeedApp {
 
                             <div>
                                 <h3 class="card-title">
-                                    <span class="card-title-link">${this.escapeHtml(title)}</span>
+                                    <button type="button" class="card-title-trigger" data-action="open-article" data-card-url="${escapedCardUrl}">${this.escapeHtml(title)}</button>
                                 </h3>
                                 ${originalTitle ? `<p class="card-subtitle-en line-clamp-2" title="${this.escapeHtml(originalTitle)}">${this.escapeHtml(originalTitle)}</p>` : ''}
                             </div>

@@ -10,7 +10,6 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
-require('dotenv').config();
 
 const SETTINGS_FILE_PATH = path.join(__dirname, '..', 'data', 'settings.json');
 
@@ -149,7 +148,11 @@ function buildConfig() {
             sourceConcurrency: getNumberConfig('AGENT_SOURCE_CONCURRENCY', 8),
             enableGoogleNewsFallback: getBooleanConfig('AGENT_GNEWS_PROXY_FALLBACK', true),
             freshnessHours: getNumberConfig('AGENT_FRESHNESS_HOURS', 48),
-            publishSecret: getConfig('PUBLISH_SECRET', getConfig('PUBLISH_API_KEY', '')),
+            get publishSecret() {
+                const primary = String(process.env.PUBLISH_SECRET || '').trim();
+                if (primary) return primary;
+                return String(process.env.PUBLISH_API_KEY || '').trim();
+            },
             siteUrl: getConfig('COREFEED_SITE_URL', `http://localhost:${getNumberConfig('PORT', 3120)}`),
             githubSyncEnabled: githubSync.enabled,
             githubPushEnabled: githubSync.pushEnabled,
@@ -266,13 +269,34 @@ const ALLOWED_DYNAMIC_SETTING_KEYS = new Set([
     'RSS_SOURCES'
 ]);
 
-function isValidHttpSnapshotUrl(rawUrl) {
-    try {
-        const parsed = new URL(String(rawUrl || '').trim());
-        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-    } catch {
-        return false;
+const PRIVILEGED_DYNAMIC_SETTING_KEYS = new Set([
+    'GITHUB_SNAPSHOT_URL',
+    'AG_GITHUB_BRANCH'
+]);
+
+const PRIVILEGED_SETTING_INPUT_KEYS = new Set([
+    'GITHUB_SNAPSHOT_URL',
+    'githubSnapshotUrl',
+    'AG_GITHUB_BRANCH'
+]);
+
+function hasPrivilegedSettingUpdates(updates) {
+    if (!updates || typeof updates !== 'object' || Array.isArray(updates)) return false;
+    for (const key of PRIVILEGED_SETTING_INPUT_KEYS) {
+        if (
+            Object.prototype.hasOwnProperty.call(updates, key) &&
+            updates[key] !== undefined &&
+            updates[key] !== null
+        ) {
+            return true;
+        }
     }
+    return false;
+}
+
+function validateDynamicSnapshotUrl(rawUrl) {
+    const { validateSnapshotUrl } = require('../routes/image_proxy');
+    return validateSnapshotUrl(rawUrl);
 }
 
 /**
@@ -288,6 +312,7 @@ config.saveDynamicSettings = function (updates = {}) {
     const current = loadSavedSettings();
     const raw = { ...updates };
     const normalizedUpdates = {};
+    const keysToClear = new Set();
 
     // 1. 兼容驼峰与别名键名映射至标准大写配置键
     if (raw.githubSyncEnabled !== undefined && raw.GITHUB_SYNC_ENABLED === undefined) {
@@ -384,19 +409,82 @@ config.saveDynamicSettings = function (updates = {}) {
             normalizedUpdates.AG_CLIENT_ID = cid;
         } else {
             delete normalizedUpdates.CLIENT_ID;
+            delete normalizedUpdates.AG_CLIENT_ID;
+            keysToClear.add('CLIENT_ID');
+            keysToClear.add('AG_CLIENT_ID');
+        }
+    } else if (normalizedUpdates.AG_CLIENT_ID !== undefined) {
+        const agCid = String(normalizedUpdates.AG_CLIENT_ID).trim();
+        if (agCid) {
+            normalizedUpdates.AG_CLIENT_ID = agCid;
+        } else {
+            delete normalizedUpdates.AG_CLIENT_ID;
+            keysToClear.add('AG_CLIENT_ID');
         }
     }
     if (normalizedUpdates.GITHUB_SNAPSHOT_URL !== undefined) {
         const snapUrl = String(normalizedUpdates.GITHUB_SNAPSHOT_URL).trim();
         if (snapUrl) {
-            if (!isValidHttpSnapshotUrl(snapUrl)) {
-                const urlErr = new Error('GITHUB_SNAPSHOT_URL 必须为有效的 http(s) URL');
-                urlErr.statusCode = 400;
-                throw urlErr;
-            }
+            validateDynamicSnapshotUrl(snapUrl);
             normalizedUpdates.GITHUB_SNAPSHOT_URL = snapUrl;
         } else {
             delete normalizedUpdates.GITHUB_SNAPSHOT_URL;
+            keysToClear.add('GITHUB_SNAPSHOT_URL');
+        }
+    }
+    if (normalizedUpdates.AG_GITHUB_BRANCH !== undefined) {
+        const branch = String(normalizedUpdates.AG_GITHUB_BRANCH).trim();
+        if (branch) {
+            if (!/^[a-zA-Z0-9._/-]{1,128}$/.test(branch) || branch.includes('..')) {
+                const branchErr = new Error('AG_GITHUB_BRANCH 必须是合法的 Git 分支名');
+                branchErr.statusCode = 400;
+                throw branchErr;
+            }
+            normalizedUpdates.AG_GITHUB_BRANCH = branch;
+        } else {
+            delete normalizedUpdates.AG_GITHUB_BRANCH;
+            keysToClear.add('AG_GITHUB_BRANCH');
+        }
+    }
+    if (normalizedUpdates.RSS_SOURCES !== undefined) {
+        const rssVal = String(normalizedUpdates.RSS_SOURCES).trim();
+        if (rssVal) {
+            normalizedUpdates.RSS_SOURCES = rssVal;
+        } else {
+            delete normalizedUpdates.RSS_SOURCES;
+            keysToClear.add('RSS_SOURCES');
+        }
+    }
+    if (normalizedUpdates.DISABLED_SOURCES !== undefined) {
+        const disabledVal = Array.isArray(normalizedUpdates.DISABLED_SOURCES)
+            ? normalizedUpdates.DISABLED_SOURCES.map(s => String(s || '').trim()).filter(Boolean).join(',')
+            : String(normalizedUpdates.DISABLED_SOURCES).trim();
+        if (disabledVal) {
+            normalizedUpdates.DISABLED_SOURCES = disabledVal;
+        } else {
+            delete normalizedUpdates.DISABLED_SOURCES;
+            keysToClear.add('DISABLED_SOURCES');
+        }
+    }
+    if (normalizedUpdates.SCHEDULE_TIMEZONE !== undefined) {
+        const tzVal = String(normalizedUpdates.SCHEDULE_TIMEZONE).trim();
+        if (tzVal) {
+            normalizedUpdates.SCHEDULE_TIMEZONE = tzVal;
+            normalizedUpdates.timezone = tzVal;
+        } else {
+            delete normalizedUpdates.SCHEDULE_TIMEZONE;
+            delete normalizedUpdates.timezone;
+            keysToClear.add('SCHEDULE_TIMEZONE');
+            keysToClear.add('timezone');
+        }
+    } else if (normalizedUpdates.timezone !== undefined) {
+        const tzAlias = String(normalizedUpdates.timezone).trim();
+        if (tzAlias) {
+            normalizedUpdates.timezone = tzAlias;
+        } else {
+            delete normalizedUpdates.timezone;
+            keysToClear.add('timezone');
+            keysToClear.add('SCHEDULE_TIMEZONE');
         }
     }
     if (normalizedUpdates.UPDATE_TIMES !== undefined) {
@@ -414,6 +502,10 @@ config.saveDynamicSettings = function (updates = {}) {
         ...normalizedUpdates,
         updatedAt: new Date().toISOString()
     };
+    for (const clearKey of keysToClear) {
+        delete merged[clearKey];
+        delete process.env[clearKey];
+    }
     const dir = path.dirname(SETTINGS_FILE_PATH);
     if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
@@ -442,6 +534,8 @@ config.saveDynamicSettings = function (updates = {}) {
 };
 
 config.ALLOWED_DYNAMIC_SETTING_KEYS = ALLOWED_DYNAMIC_SETTING_KEYS;
+config.PRIVILEGED_DYNAMIC_SETTING_KEYS = PRIVILEGED_DYNAMIC_SETTING_KEYS;
+config.hasPrivilegedSettingUpdates = hasPrivilegedSettingUpdates;
 
 /**
  * 重新加载配置

@@ -17,6 +17,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
+const crypto = require('node:crypto');
 const { execFileSync, spawnSync } = require('node:child_process');
 const axios = require('axios');
 
@@ -24,7 +25,7 @@ const config = require('../config');
 const stateManager = require('../services/state_manager');
 const { AudioBroadcastService, computeBufferSha256 } = require('../services/audio_broadcast_service');
 const { computeHarvestId, inspectCandidates } = require('../scripts/ag-harvest');
-const { runPublish, computeNewsEditionId, resolveEditionMatchedAudio } = require('../scripts/ag-publish');
+const { runPublish, resolveEditionMatchedAudio } = require('../scripts/ag-publish');
 const { runSyncPulse } = require('../scripts/ag-sync-pulse');
 const { resolveColabPython } = require('../scripts/ag-tts');
 const {
@@ -32,7 +33,110 @@ const {
     resolveRemoteBranchSha,
     fetchRemoteSnapshotViaGit
 } = require('../utils/github_sync');
-const { getHttpsAgent, isInsecureTlsAllowed } = require('../utils/network_config');
+const { getHttpsAgent, isInsecureTlsAllowed, isLocalOrLanUrl } = require('../utils/network_config');
+
+function resolvePythonBinary() {
+    const candidates = [
+        { command: 'python3', prefixArgs: [] },
+        { command: 'python', prefixArgs: [] },
+        ...(process.platform === 'win32' ? [{ command: 'py', prefixArgs: ['-3'] }] : [])
+    ];
+    for (const cand of candidates) {
+        const probe = spawnSync(cand.command, [...cand.prefixArgs, '--version'], {
+            encoding: 'utf8',
+            windowsHide: true
+        });
+        if (
+            !probe.error &&
+            probe.status === 0 &&
+            probe.status !== 9009 &&
+            /Python\s+3\./i.test(`${probe.stdout || ''} ${probe.stderr || ''}`)
+        ) {
+            return cand;
+        }
+    }
+    throw new Error('No working Python 3 interpreter found in PATH (tried python3, python, py -3)');
+}
+
+function resolveOpenSslBinary() {
+    const candidates = ['openssl'];
+    if (process.platform === 'win32') {
+        const pf = process.env.ProgramFiles || 'C:\\Program Files';
+        const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+        candidates.push(
+            path.join(pf, 'Git', 'usr', 'bin', 'openssl.exe'),
+            path.join(pf, 'Git', 'mingw64', 'bin', 'openssl.exe'),
+            path.join(pf86, 'Git', 'usr', 'bin', 'openssl.exe'),
+            path.join(pf86, 'Git', 'mingw64', 'bin', 'openssl.exe'),
+            'C:\\Program Files\\Git\\usr\\bin\\openssl.exe',
+            'C:\\Program Files\\Git\\mingw64\\bin\\openssl.exe'
+        );
+    }
+    const seen = new Set();
+    for (const cand of candidates) {
+        if (!cand || seen.has(cand)) continue;
+        seen.add(cand);
+        if (cand !== 'openssl' && !fs.existsSync(cand)) continue;
+        const probe = spawnSync(cand, ['version'], { encoding: 'utf8', windowsHide: true });
+        if (!probe.error && probe.status === 0) {
+            return cand;
+        }
+    }
+    return null;
+}
+
+function encodeDerLength(len) {
+    if (len < 0x80) return Buffer.from([len]);
+    const bytes = [];
+    let remaining = len;
+    while (remaining > 0) {
+        bytes.unshift(remaining & 0xff);
+        remaining >>= 8;
+    }
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derTag(tag, content) {
+    const body = Buffer.isBuffer(content) ? content : Buffer.concat(content);
+    return Buffer.concat([Buffer.from([tag]), encodeDerLength(body.length), body]);
+}
+
+function generateSelfSignedCertWithNode(keyPath, certPath) {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const algId = Buffer.from('300d06092a864886f70d01010b0500', 'hex'); // sha256WithRSAEncryption + NULL
+    const cnOid = Buffer.from('0603550403', 'hex'); // OID 2.5.4.3 (commonName)
+    const cnValue = derTag(0x0c, Buffer.from('127.0.0.1', 'ascii')); // UTF8String
+    const name = derTag(0x30, [derTag(0x31, [derTag(0x30, [cnOid, cnValue])])]);
+    const validity = derTag(0x30, [
+        derTag(0x17, Buffer.from('250101000000Z', 'ascii')),
+        derTag(0x17, Buffer.from('491231235959Z', 'ascii'))
+    ]);
+    const serial = derTag(0x02, Buffer.from([0x01]));
+    const spki = publicKey.export({ type: 'spki', format: 'der' });
+    const tbsCert = derTag(0x30, [serial, algId, name, validity, name, spki]);
+    const signature = crypto.sign('sha256', tbsCert, privateKey);
+    const sigBitString = derTag(0x03, [Buffer.from([0x00]), signature]);
+    const certDer = derTag(0x30, [tbsCert, algId, sigBitString]);
+    const certB64 = certDer.toString('base64').match(/.{1,64}/g).join('\n');
+
+    fs.writeFileSync(keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }), 'utf8');
+    fs.writeFileSync(certPath, `-----BEGIN CERTIFICATE-----\n${certB64}\n-----END CERTIFICATE-----\n`, 'utf8');
+}
+
+function createTestSelfSignedCert(keyPath, certPath) {
+    const opensslBin = resolveOpenSslBinary();
+    if (opensslBin) {
+        execFileSync(opensslBin, [
+            'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+            '-keyout', keyPath,
+            '-out', certPath,
+            '-days', '1',
+            '-subj', '/CN=127.0.0.1'
+        ], { stdio: 'ignore', windowsHide: true });
+        return;
+    }
+    generateSelfSignedCertWithNode(keyPath, certPath);
+}
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DATA_DIR = config.storage.dataDir;
@@ -414,6 +518,37 @@ describe('CoreFeed v2.0 — Phase 2 Editorial Pipeline Integrity & TLS Switch Su
                 assert.equal(strictRes.validation.warnings.length, 0);
                 assert.ok(strictRes.validation.errors.every(e => e.startsWith('[STRICT] ')));
                 assert.equal(strictRes.validation.errors.length, relaxedRes.validation.warnings.length);
+
+                // 2d. Oversized keyPoints (>3, e.g. 5 items) must NOT be silently sliced before validator runs
+                const fiveKeyPointsPath = path.join(tmpDir, 'five_keypoints.json');
+                fs.writeFileSync(fiveKeyPointsPath, JSON.stringify({
+                    harvestId: candFixture.harvestId,
+                    articles: [
+                        createValidCompiledArticle(1, {
+                            keyPoints: [
+                                '第一条中文核心看点描述',
+                                '第二条中文核心看点描述',
+                                '第三条中文核心看点描述',
+                                '第四条中文核心看点描述',
+                                '第五条中文核心看点描述'
+                            ]
+                        })
+                    ],
+                    summaryArticle: {
+                        title: '看点计数验证综述',
+                        content: '### 宏观\n\n验证看点数量不做静默截断 [NEWS_1]。'
+                    }
+                }, null, 2), 'utf8');
+                const fiveKpRes = await runPublish({
+                    candidates: candPath,
+                    compiled: fiveKeyPointsPath,
+                    validateOnly: true,
+                    strict: false
+                });
+                assert.ok(
+                    fiveKpRes.validation.warnings.some(w => w.includes('核心看点数量为 5 条')),
+                    'Validator must observe true keyPoints count (5) instead of silently sliced count'
+                );
             } finally {
                 if (prevNewsBuf !== null) fs.writeFileSync(newsFile, prevNewsBuf);
             }
@@ -761,9 +896,9 @@ describe('CoreFeed v2.0 — Phase 2 Editorial Pipeline Integrity & TLS Switch Su
                 }
             }, null, 2), 'utf8');
 
-            const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+            const pyBin = resolvePythonBinary();
             const ttsScript = path.join(ROOT_DIR, 'scripts', 'ag-generate-tts.py');
-            const dryOut = execFileSync(pyBin, [ttsScript, '--mode', 'news', '--data-dir', ttsDataDir, '--dry-run-script'], {
+            const dryOut = execFileSync(pyBin.command, [...pyBin.prefixArgs, ttsScript, '--mode', 'news', '--data-dir', ttsDataDir, '--dry-run-script'], {
                 encoding: 'utf8'
             });
             const dryJson = JSON.parse(dryOut);
@@ -774,8 +909,8 @@ describe('CoreFeed v2.0 — Phase 2 Editorial Pipeline Integrity & TLS Switch Su
 
             // 5c. --max-total-chars rejects oversized scripts before Colab launch
             const overCap = spawnSync(
-                pyBin,
-                [ttsScript, '--mode', 'news', '--data-dir', ttsDataDir, '--max-total-chars', '20', '--dry-run-script'],
+                pyBin.command,
+                [...pyBin.prefixArgs, ttsScript, '--mode', 'news', '--data-dir', ttsDataDir, '--max-total-chars', '20', '--dry-run-script'],
                 { encoding: 'utf8' }
             );
             assert.notEqual(overCap.status, 0);
@@ -797,8 +932,8 @@ describe('CoreFeed v2.0 — Phase 2 Editorial Pipeline Integrity & TLS Switch Su
             }, null, 2), 'utf8');
 
             const reuseRun = spawnSync(
-                pyBin,
-                [ttsScript, '--mode', 'news', '--data-dir', ttsDataDir],
+                pyBin.command,
+                [...pyBin.prefixArgs, ttsScript, '--mode', 'news', '--data-dir', ttsDataDir],
                 {
                     encoding: 'utf8',
                     env: {
@@ -814,8 +949,8 @@ describe('CoreFeed v2.0 — Phase 2 Editorial Pipeline Integrity & TLS Switch Su
 
             // 5e. --force bypasses reuse and hits preflight missing-script check cleanly
             const preflightFail = spawnSync(
-                pyBin,
-                [ttsScript, '--mode', 'news', '--data-dir', ttsDataDir, '--force'],
+                pyBin.command,
+                [...pyBin.prefixArgs, ttsScript, '--mode', 'news', '--data-dir', ttsDataDir, '--force'],
                 {
                     encoding: 'utf8',
                     env: {
@@ -828,7 +963,7 @@ describe('CoreFeed v2.0 — Phase 2 Editorial Pipeline Integrity & TLS Switch Su
             assert.notEqual(preflightFail.status, 0);
             assert.match(preflightFail.stderr || '', /QWEN3_JOB_RUNNER/);
 
-            // 5f. Python unit verification of env path resolution and _verify_zero_billing()
+            // 5f. Python unit verification of env path resolution, snapshot URL unwrapping, and _verify_zero_billing()
             const pyCheckCode = `
 import importlib.util, json, os, sys
 spec = importlib.util.spec_from_file_location("ag_tts", sys.argv[1])
@@ -838,6 +973,16 @@ spec.loader.exec_module(mod)
 assert str(mod.COLAB_REPO_ROOT) == os.environ["QWEN3_COLAB_ROOT"]
 assert str(mod.SKILL_JOB_RUNNER) == os.environ["QWEN3_JOB_RUNNER"]
 assert mod.RAW_SNAPSHOT_BASE == "https://example.com/custom-snap"
+
+os.environ.pop("COREFEED_SNAPSHOT_RAW_BASE", None)
+os.environ["GITHUB_SNAPSHOT_URL"] = "https://ghfast.top/https://raw.githubusercontent.com/forkuser/CoreFeed/ag-snapshot/manifest.json"
+assert mod._resolve_snapshot_raw_base() == "https://raw.githubusercontent.com/forkuser/CoreFeed/ag-snapshot"
+
+os.environ["GITHUB_SNAPSHOT_URL"] = "https://api.github.com/repos/forkuser/CoreFeed/contents/manifest.json?ref=custom-snap"
+assert mod._resolve_snapshot_raw_base() == "https://raw.githubusercontent.com/forkuser/CoreFeed/custom-snap"
+
+os.environ["GITHUB_SNAPSHOT_URL"] = "https://ghfast.top/https://api.github.com/repos/forkuser/CoreFeed/contents/sub/latest.json?ref=ag-snapshot"
+assert mod._resolve_snapshot_raw_base() == "https://raw.githubusercontent.com/forkuser/CoreFeed/ag-snapshot/sub"
 
 bad_cases = [
     {},
@@ -864,7 +1009,7 @@ for case in good_cases:
 
 print("PY_UNIT_OK")
 `;
-            const pyUnitOut = execFileSync(pyBin, ['-c', pyCheckCode, ttsScript], {
+            const pyUnitOut = execFileSync(pyBin.command, [...pyBin.prefixArgs, '-c', pyCheckCode, ttsScript], {
                 encoding: 'utf8',
                 env: {
                     ...process.env,
@@ -886,13 +1031,32 @@ print("PY_UNIT_OK")
         let httpsServer = null;
 
         try {
-            execFileSync('openssl', [
-                'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-                '-keyout', keyPath,
-                '-out', certPath,
-                '-days', '1',
-                '-subj', '/CN=127.0.0.1'
-            ], { stdio: 'ignore' });
+            createTestSelfSignedCert(keyPath, certPath);
+
+            // Verify shared isLocalOrLanUrl helper covers all local/LAN hosts and rejects public hosts
+            for (const lanUrl of [
+                'http://localhost:3120/api/agent/publish',
+                'http://127.0.0.1:3120/api/agent/publish',
+                'http://[::1]:3120/api/agent/publish',
+                'http://10.0.0.5:3120/api/agent/publish',
+                'http://192.168.1.2:3120/api/agent/publish',
+                'http://172.16.0.10:3120/api/agent/publish',
+                'http://172.31.255.1:3120/api/agent/publish',
+                'http://router.local:3120',
+                'http://corefeed.lan:3120',
+                'http://svc.internal:3120',
+                'http://host.docker.internal:3120'
+            ]) {
+                assert.equal(isLocalOrLanUrl(lanUrl), true, `Expected LAN URL to match: ${lanUrl}`);
+            }
+            for (const pubUrl of [
+                'https://raw.githubusercontent.com/alanhsun/CoreFeed/ag-snapshot/manifest.json',
+                'http://172.32.0.1:3120',
+                'https://8.8.8.8',
+                ''
+            ]) {
+                assert.equal(isLocalOrLanUrl(pubUrl), false, `Expected non-LAN URL to return false: ${pubUrl}`);
+            }
 
             httpsServer = https.createServer(
                 { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) },

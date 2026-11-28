@@ -16,7 +16,7 @@ set -e
 REMOTE_DIR="${REMOTE_DIR:-${APP_DIR:-/opt/corefeed}}"
 APP_PORT="${APP_PORT:-3120}"
 CONTAINER_NAME="${CONTAINER_NAME:-corefeed}"
-IMAGE_NAME="${IMAGE_NAME:-corefeed:2.0}"
+IMAGE_NAME="${IMAGE_NAME:-corefeed:3.0}"
 COREFEED_REPO="${COREFEED_REPO:-alanhsun/CoreFeed}"
 COREFEED_BRANCH="${COREFEED_BRANCH:-main}"
 AG_GITHUB_BRANCH="${AG_GITHUB_BRANCH:-ag-snapshot}"
@@ -29,6 +29,22 @@ FORCE_REBUILD="${FORCE_REBUILD:-0}"
 RESET_SCHEDULE="${RESET_SCHEDULE:-0}"
 WAIT_RETRIES="${WAIT_RETRIES:-15}"
 WAIT_INTERVAL="${WAIT_INTERVAL:-1}"
+CODE_BACKUP_DIR="${REMOTE_DIR}/.code-prev"
+HAS_CODE_BACKUP="0"
+TARBALL_PATH=""
+EXTRACT_STAGE=""
+STAGE_CODE_DIR=""
+
+cleanup_stage() {
+  if [ -n "${EXTRACT_STAGE}" ] && [ -d "${EXTRACT_STAGE}" ]; then
+    rm -rf "${EXTRACT_STAGE:?}" 2>/dev/null || true
+  fi
+  if [ -n "${TARBALL_PATH}" ] && [ -f "${TARBALL_PATH}" ]; then
+    rm -f "${TARBALL_PATH}" 2>/dev/null || true
+  fi
+}
+
+trap cleanup_stage EXIT
 
 for arg in "$@"; do
   case "$arg" in
@@ -122,20 +138,65 @@ compute_file_hash() {
   fi
 }
 
+backup_code_tree() {
+  _root="$1"
+  _backup="$2"
+  rm -rf "${_backup:?}" || return 1
+  _found="0"
+  for _dir in public views services config routes middleware utils scripts integrations; do
+    if [ -d "${_root}/${_dir}" ]; then
+      if [ "$_found" = "0" ]; then
+        mkdir -p "${_backup}" || return 1
+        _found="1"
+      fi
+      cp -rf "${_root}/${_dir}" "${_backup}/" || return 1
+    fi
+  done
+  for _file in server.js package.json package-lock.json; do
+    if [ -f "${_root}/${_file}" ]; then
+      if [ "$_found" = "0" ]; then
+        mkdir -p "${_backup}" || return 1
+        _found="1"
+      fi
+      cp -f "${_root}/${_file}" "${_backup}/${_file}" || return 1
+    fi
+  done
+  [ "$_found" = "1" ]
+}
+
+restore_code_tree() {
+  _backup="$1"
+  _root="$2"
+  [ -d "${_backup}" ] || return 0
+  for _dir in public views services config routes middleware utils scripts integrations; do
+    rm -rf "${_root:?}/${_dir}" || return 1
+    if [ -d "${_backup}/${_dir}" ]; then
+      cp -rf "${_backup}/${_dir}" "${_root}/" || return 1
+    fi
+  done
+  for _file in server.js package.json package-lock.json; do
+    if [ -f "${_backup}/${_file}" ]; then
+      cp -f "${_backup}/${_file}" "${_root}/${_file}" || return 1
+    else
+      rm -f "${_root:?}/${_file}" || return 1
+    fi
+  done
+}
+
 sync_code_tree() {
   _src="$1"
   _dst="$2"
   for _dir in public views services config routes middleware utils scripts integrations; do
     if [ -d "${_src}/${_dir}" ]; then
-      rm -rf "${_dst:?}/${_dir}"
-      cp -rf "${_src}/${_dir}" "${_dst}/"
+      rm -rf "${_dst:?}/${_dir}" || return 1
+      cp -rf "${_src}/${_dir}" "${_dst}/" || return 1
     fi
   done
   for _item in "${_src}"/* "${_src}"/.env.example "${_src}"/.dockerignore; do
     [ -f "$_item" ] || continue
     _base=$(basename "$_item")
     [ "$_base" = ".env" ] && continue
-    cp -f "$_item" "${_dst}/${_base}"
+    cp -f "$_item" "${_dst}/${_base}" || return 1
   done
   if [ -f "${_dst}/docker-entrypoint.sh" ]; then
     chmod +x "${_dst}/docker-entrypoint.sh" 2>/dev/null || true
@@ -150,17 +211,17 @@ sync_settings_json() {
   _active_enabled="$2"
   _active_times="$3"
   _active_tz="$4"
-  _default_snap="$5"
+  _active_snap="$5"
   _settings_dir=$(dirname "$_settings_file")
   mkdir -p "$_settings_dir"
   _node_script='
     const fs = require("fs");
-    const file = process.env.SETTINGS_FILE || process.argv[1];
+    const file = process.argv[1] || process.env.SETTINGS_FILE;
     const activeEnabled = process.env.ACTIVE_AUTO_UPDATE !== "false";
     const activeTimesStr = (process.env.ACTIVE_UPDATE_TIMES || "08:00,12:30,19:30").trim();
     const activeTimesArr = activeTimesStr.split(",").map(s => s.trim()).filter(Boolean);
     const activeTz = (process.env.ACTIVE_TIMEZONE || "Asia/Shanghai").trim();
-    const defaultSnap = process.env.DEFAULT_SNAPSHOT_URL || "https://raw.githubusercontent.com/alanhsun/CoreFeed/ag-snapshot/manifest.json";
+    const activeSnap = process.env.ACTIVE_SNAPSHOT_URL || process.env.DEFAULT_SNAPSHOT_URL || "https://raw.githubusercontent.com/alanhsun/CoreFeed/ag-snapshot/manifest.json";
     let current = {};
     try {
       if (fs.existsSync(file)) {
@@ -179,41 +240,53 @@ sync_settings_json() {
       timezone: activeTz,
       GITHUB_SYNC_ENABLED: current.GITHUB_SYNC_ENABLED !== undefined ? current.GITHUB_SYNC_ENABLED : true,
       GITHUB_SYNC_INTERVAL_MINUTES: current.GITHUB_SYNC_INTERVAL_MINUTES && Number(current.GITHUB_SYNC_INTERVAL_MINUTES) !== 5 && Number(current.GITHUB_SYNC_INTERVAL_MINUTES) !== 15 ? Number(current.GITHUB_SYNC_INTERVAL_MINUTES) : 60,
-      GITHUB_SNAPSHOT_URL: current.GITHUB_SNAPSHOT_URL || defaultSnap,
+      GITHUB_SNAPSHOT_URL: current.GITHUB_SNAPSHOT_URL || activeSnap,
       updatedAt: new Date().toISOString()
     };
-    fs.writeFileSync(file, JSON.stringify(updated, null, 2) + "\n", "utf8");
+    const tmpFile = file + ".tmp." + process.pid;
+    try {
+      fs.writeFileSync(tmpFile, JSON.stringify(updated, null, 2) + "\n", "utf8");
+      fs.renameSync(tmpFile, file);
+    } catch (err) {
+      try { fs.unlinkSync(tmpFile); } catch (_) {}
+      throw err;
+    }
   '
   if command -v node >/dev/null 2>&1; then
     SETTINGS_FILE="$_settings_file" \
     ACTIVE_AUTO_UPDATE="$_active_enabled" \
     ACTIVE_UPDATE_TIMES="$_active_times" \
     ACTIVE_TIMEZONE="$_active_tz" \
-    DEFAULT_SNAPSHOT_URL="$_default_snap" \
+    ACTIVE_SNAPSHOT_URL="$_active_snap" \
       node -e "$_node_script" "$_settings_file" 2>/dev/null || true
   elif command -v jq >/dev/null 2>&1; then
     [ -f "$_settings_file" ] || printf '{}\n' > "$_settings_file"
     _jq_enabled="true"
     [ "$_active_enabled" = "false" ] && _jq_enabled="false"
-    jq \
+    if jq \
       --argjson en "$_jq_enabled" \
       --arg times "$_active_times" \
       --arg tz "$_active_tz" \
-      --arg snap "$_default_snap" \
-      '.AUTO_UPDATE_ENABLED=$en | .enabled=$en | .scheduleEnabled=$en | .UPDATE_TIMES=$times | .updateTimes=$times | .scheduleTimes=($times | split(",")) | .SCHEDULE_TIMEZONE=$tz | .timezone=$tz | .GITHUB_SYNC_ENABLED=(if .GITHUB_SYNC_ENABLED == null then true else .GITHUB_SYNC_ENABLED end) | .GITHUB_SYNC_INTERVAL_MINUTES=(if .GITHUB_SYNC_INTERVAL_MINUTES == null or .GITHUB_SYNC_INTERVAL_MINUTES == 5 or .GITHUB_SYNC_INTERVAL_MINUTES == 15 then 60 else .GITHUB_SYNC_INTERVAL_MINUTES end) | .GITHUB_SNAPSHOT_URL=(.GITHUB_SNAPSHOT_URL // $snap)' \
-      "$_settings_file" > "${_settings_file}.tmp" 2>/dev/null && mv "${_settings_file}.tmp" "$_settings_file" || rm -f "${_settings_file}.tmp"
+      --arg snap "$_active_snap" \
+      '.AUTO_UPDATE_ENABLED=$en | .enabled=$en | .scheduleEnabled=$en | .UPDATE_TIMES=$times | .updateTimes=$times | .scheduleTimes=($times | split(",")) | .SCHEDULE_TIMEZONE=$tz | .timezone=$tz | .GITHUB_SYNC_ENABLED=(if .GITHUB_SYNC_ENABLED == null then true else .GITHUB_SYNC_ENABLED end) | .GITHUB_SYNC_INTERVAL_MINUTES=(if .GITHUB_SYNC_INTERVAL_MINUTES == null or .GITHUB_SYNC_INTERVAL_MINUTES == 5 or .GITHUB_SYNC_INTERVAL_MINUTES == 15 then 60 else .GITHUB_SYNC_INTERVAL_MINUTES end) | .GITHUB_SNAPSHOT_URL=(if (.GITHUB_SNAPSHOT_URL // "") == "" then $snap else .GITHUB_SNAPSHOT_URL end)' \
+      "$_settings_file" > "${_settings_file}.tmp" 2>/dev/null; then
+      mv "${_settings_file}.tmp" "$_settings_file"
+    else
+      rm -f "${_settings_file}.tmp"
+    fi
   elif command -v docker >/dev/null 2>&1 && docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
     docker run --rm \
       -e ACTIVE_AUTO_UPDATE="$_active_enabled" \
       -e ACTIVE_UPDATE_TIMES="$_active_times" \
       -e ACTIVE_TIMEZONE="$_active_tz" \
-      -e DEFAULT_SNAPSHOT_URL="$_default_snap" \
+      -e ACTIVE_SNAPSHOT_URL="$_active_snap" \
       -v "${REMOTE_DIR}/data:/app/data" \
       "${IMAGE_NAME}" node -e "$_node_script" "/app/data/settings.json" >/dev/null 2>&1 || true
   elif [ ! -f "$_settings_file" ]; then
     _json_enabled="true"
     [ "$_active_enabled" = "false" ] && _json_enabled="false"
-    cat > "$_settings_file" <<EOF
+    _settings_tmp="${_settings_file}.tmp.$$"
+    cat > "$_settings_tmp" <<EOF
 {
   "AUTO_UPDATE_ENABLED": ${_json_enabled},
   "enabled": ${_json_enabled},
@@ -224,20 +297,21 @@ sync_settings_json() {
   "timezone": "${_active_tz}",
   "GITHUB_SYNC_ENABLED": true,
   "GITHUB_SYNC_INTERVAL_MINUTES": 60,
-  "GITHUB_SNAPSHOT_URL": "${_default_snap}"
+  "GITHUB_SNAPSHOT_URL": "${_active_snap}"
 }
 EOF
+    mv "$_settings_tmp" "$_settings_file"
   fi
 }
 
 check_health() {
   _health_url="http://127.0.0.1:${APP_PORT}/api/health"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --connect-timeout 3 --max-time 5 "$_health_url" >/dev/null 2>&1 && return 0
+    curl -fsS --noproxy '*' --connect-timeout 3 --max-time 5 "$_health_url" >/dev/null 2>&1 && return 0
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO- -T 5 "$_health_url" >/dev/null 2>&1 && return 0
+    wget --no-proxy -qO- -T 5 "$_health_url" >/dev/null 2>&1 && return 0
   elif command -v docker >/dev/null 2>&1; then
-    docker exec "${CONTAINER_NAME}" wget --no-verbose --tries=1 --spider "http://127.0.0.1:3120/api/health" >/dev/null 2>&1 && return 0
+    docker exec "${CONTAINER_NAME}" wget --no-proxy --no-verbose --tries=1 --spider "http://127.0.0.1:3120/api/health" >/dev/null 2>&1 && return 0
   fi
   return 1
 }
@@ -248,10 +322,10 @@ post_schedule_config() {
   _payload=$(printf '{"enabled":%s,"updateTimes":"%s"}' "$_en_bool" "${ACTIVE_UPDATE_TIMES}")
   _url="http://127.0.0.1:${APP_PORT}/api/schedule/config"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS -X POST "$_url" -H "X-Requested-With: CoreFeed-WebUI" -H "Content-Type: application/json" -d "$_payload" >/dev/null 2>&1 && return 0
+    curl -fsS --noproxy '*' -X POST "$_url" -H "X-Requested-With: CoreFeed-WebUI" -H "Content-Type: application/json" -d "$_payload" >/dev/null 2>&1 && return 0
   fi
   if command -v wget >/dev/null 2>&1; then
-    wget -qO- --header="X-Requested-With: CoreFeed-WebUI" --header="Content-Type: application/json" --post-data="$_payload" "$_url" >/dev/null 2>&1 && return 0
+    wget --no-proxy -qO- --header="X-Requested-With: CoreFeed-WebUI" --header="Content-Type: application/json" --post-data="$_payload" "$_url" >/dev/null 2>&1 && return 0
   fi
   if command -v docker >/dev/null 2>&1; then
     docker exec -e CF_SCHED_PAYLOAD="$_payload" "${CONTAINER_NAME}" node -e '
@@ -268,17 +342,36 @@ post_schedule_config() {
 pull_github_snapshot() {
   _payload='{"force":true,"trigger":"ui"}'
   _url="http://127.0.0.1:${APP_PORT}/api/agent/pull-github"
+  _publish_secret=$(get_env_var_from_file "PUBLISH_SECRET" "${REMOTE_DIR}/.env")
+  if is_empty_env_val "$_publish_secret"; then
+    _publish_secret=$(get_env_var_from_file "PUBLISH_API_KEY" "${REMOTE_DIR}/.env")
+  fi
+  if is_empty_env_val "$_publish_secret"; then
+    _publish_secret=""
+  fi
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS -X POST "$_url" -H "X-Requested-With: CoreFeed-WebUI" -H "Content-Type: application/json" -d "$_payload" >/dev/null 2>&1 && return 0
+    if [ -n "$_publish_secret" ]; then
+      curl -fsS --noproxy '*' -X POST "$_url" -H "X-Requested-With: CoreFeed-WebUI" -H "Content-Type: application/json" -H "X-Publish-Secret: ${_publish_secret}" -d "$_payload" >/dev/null 2>&1 && return 0
+    else
+      curl -fsS --noproxy '*' -X POST "$_url" -H "X-Requested-With: CoreFeed-WebUI" -H "Content-Type: application/json" -d "$_payload" >/dev/null 2>&1 && return 0
+    fi
   fi
   if command -v wget >/dev/null 2>&1; then
-    wget -qO- --header="X-Requested-With: CoreFeed-WebUI" --header="Content-Type: application/json" --post-data="$_payload" "$_url" >/dev/null 2>&1 && return 0
+    if [ -n "$_publish_secret" ]; then
+      wget --no-proxy -qO- --header="X-Requested-With: CoreFeed-WebUI" --header="Content-Type: application/json" --header="X-Publish-Secret: ${_publish_secret}" --post-data="$_payload" "$_url" >/dev/null 2>&1 && return 0
+    else
+      wget --no-proxy -qO- --header="X-Requested-With: CoreFeed-WebUI" --header="Content-Type: application/json" --post-data="$_payload" "$_url" >/dev/null 2>&1 && return 0
+    fi
   fi
   if command -v docker >/dev/null 2>&1; then
-    docker exec "${CONTAINER_NAME}" node -e '
+    docker exec -e CF_PUBLISH_SECRET="$_publish_secret" "${CONTAINER_NAME}" node -e '
+      const headers = { "X-Requested-With": "CoreFeed-WebUI", "Content-Type": "application/json" };
+      if (process.env.CF_PUBLISH_SECRET) {
+        headers["X-Publish-Secret"] = process.env.CF_PUBLISH_SECRET;
+      }
       fetch("http://127.0.0.1:3120/api/agent/pull-github", {
         method: "POST",
-        headers: { "X-Requested-With": "CoreFeed-WebUI", "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ force: true, trigger: "ui" })
       }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1));
     ' >/dev/null 2>&1 && return 0
@@ -295,25 +388,26 @@ echo "========================================================"
 
 mkdir -p "${REMOTE_DIR}/data" "${REMOTE_DIR}/logs" "${TMP_DIR}"
 
-echo "📥 [1/4] 正在从 GitHub 拉取最新源码..."
+echo "📥 [1/4] 正在拉取最新源码至暂存目录..."
 if [ -n "${LOCAL_SRC_DIR:-}" ] && [ -d "${LOCAL_SRC_DIR}" ]; then
-  sync_code_tree "${LOCAL_SRC_DIR}" "${REMOTE_DIR}"
+  STAGE_CODE_DIR="${LOCAL_SRC_DIR}"
 else
-  EXTRACT_STAGE="${TMP_DIR}/corefeed-extract"
-  rm -rf "${TMP_DIR}/corefeed.tar.gz" "${EXTRACT_STAGE}"
+  TARBALL_PATH="${TMP_DIR}/corefeed-$$.tar.gz"
+  EXTRACT_STAGE="${TMP_DIR}/corefeed-extract-$$"
+  rm -rf "${TARBALL_PATH}" "${EXTRACT_STAGE}"
   FALLBACK_TARBALL_URL="https://ghfast.top/${TARBALL_URL}"
   DOWNLOAD_OK="0"
   if command -v curl >/dev/null 2>&1; then
-    if curl -fsSL --connect-timeout 15 --max-time 60 "${TARBALL_URL}" -o "${TMP_DIR}/corefeed.tar.gz"; then
+    if curl -fsSL --connect-timeout 15 --max-time 60 "${TARBALL_URL}" -o "${TARBALL_PATH}"; then
       DOWNLOAD_OK="1"
-    elif curl -fsSL --connect-timeout 15 --max-time 60 "${FALLBACK_TARBALL_URL}" -o "${TMP_DIR}/corefeed.tar.gz"; then
+    elif curl -fsSL --connect-timeout 15 --max-time 60 "${FALLBACK_TARBALL_URL}" -o "${TARBALL_PATH}"; then
       echo "⚠️ GitHub 直连失败，已自动切换镜像下载源码"
       DOWNLOAD_OK="1"
     fi
   elif command -v wget >/dev/null 2>&1; then
-    if wget -q -T 60 -O "${TMP_DIR}/corefeed.tar.gz" "${TARBALL_URL}"; then
+    if wget -q -T 60 -O "${TARBALL_PATH}" "${TARBALL_URL}"; then
       DOWNLOAD_OK="1"
-    elif wget -q -T 60 -O "${TMP_DIR}/corefeed.tar.gz" "${FALLBACK_TARBALL_URL}"; then
+    elif wget -q -T 60 -O "${TARBALL_PATH}" "${FALLBACK_TARBALL_URL}"; then
       echo "⚠️ GitHub 直连失败，已自动切换镜像下载源码"
       DOWNLOAD_OK="1"
     fi
@@ -321,27 +415,60 @@ else
     echo "❌ 错误: 未找到 wget 或 curl 命令"
     exit 1
   fi
-  if [ "${DOWNLOAD_OK}" != "1" ] || [ ! -s "${TMP_DIR}/corefeed.tar.gz" ]; then
+  if [ "${DOWNLOAD_OK}" != "1" ] || [ ! -s "${TARBALL_PATH}" ]; then
     echo "❌ 错误: 无法下载源码压缩包 (${TARBALL_URL})"
     exit 1
   fi
 
-  echo "📂 正在同步最新代码至 ${REMOTE_DIR} (清理旧代码目录并保留已有 data / logs / .env)..."
   mkdir -p "${EXTRACT_STAGE}"
-  tar -xzf "${TMP_DIR}/corefeed.tar.gz" -C "${EXTRACT_STAGE}"
+  tar -xzf "${TARBALL_PATH}" -C "${EXTRACT_STAGE}"
   SRC_EXTRACT_DIR=$(find "${EXTRACT_STAGE}" -mindepth 1 -maxdepth 1 -type d | head -n 1)
   if [ -z "${SRC_EXTRACT_DIR}" ] || [ ! -d "${SRC_EXTRACT_DIR}" ]; then
     SRC_EXTRACT_DIR="${EXTRACT_STAGE}"
   fi
-  sync_code_tree "${SRC_EXTRACT_DIR}" "${REMOTE_DIR}"
-  rm -rf "${TMP_DIR}/corefeed.tar.gz" "${EXTRACT_STAGE}"
+  STAGE_CODE_DIR="${SRC_EXTRACT_DIR}"
+  rm -f "${TARBALL_PATH}"
+fi
+
+DEPS_FILE="${STAGE_CODE_DIR}/package-lock.json"
+[ -f "${DEPS_FILE}" ] || DEPS_FILE="${STAGE_CODE_DIR}/package.json"
+DEPS_HASH_FILE="${REMOTE_DIR}/data/.deps.sha256"
+CURRENT_DEPS_HASH=$(compute_file_hash "${DEPS_FILE}")
+STORED_DEPS_HASH=""
+if [ -f "${DEPS_HASH_FILE}" ]; then
+  STORED_DEPS_HASH=$(cat "${DEPS_HASH_FILE}" 2>/dev/null || true)
+fi
+
+if [ -n "${CURRENT_DEPS_HASH}" ] && [ -n "${STORED_DEPS_HASH}" ] && [ "${CURRENT_DEPS_HASH}" != "${STORED_DEPS_HASH}" ]; then
+  echo "📦 检测到依赖清单变更，已自动触发 Docker 基础镜像重建..."
+  FORCE_REBUILD="1"
+fi
+
+if [ "${FORCE_REBUILD}" = "1" ] || ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
+  echo "🔨 [2/4] 正在基于暂存源码构建 Docker 基础镜像 ${IMAGE_NAME} (旧容器与线上代码目录保持不受影响)..."
+  if ! docker build -t "${IMAGE_NAME}" "${STAGE_CODE_DIR}"; then
+    echo "❌ Docker 镜像构建失败，线上代码目录与正在运行的旧容器保持原样不受影响。"
+    exit 1
+  fi
+  if [ -n "${CURRENT_DEPS_HASH}" ]; then
+    printf '%s\n' "${CURRENT_DEPS_HASH}" > "${DEPS_HASH_FILE}"
+  fi
+else
+  echo "⚡ [2/4] 检测到已存在 ${IMAGE_NAME} 镜像且依赖未变化，跳过构建（目录挂载秒级热更新）..."
+  if [ -n "${CURRENT_DEPS_HASH}" ] && [ ! -f "${DEPS_HASH_FILE}" ]; then
+    printf '%s\n' "${CURRENT_DEPS_HASH}" > "${DEPS_HASH_FILE}"
+  fi
 fi
 
 cd "${REMOTE_DIR}"
 
 ENV_NEWLY_CREATED="0"
 if [ ! -f .env ]; then
-  if [ -f .env.example ]; then
+  if [ -f "${STAGE_CODE_DIR}/.env.example" ]; then
+    cp "${STAGE_CODE_DIR}/.env.example" .env
+    ENV_NEWLY_CREATED="1"
+    echo "📝 已生成默认 .env 配置文件"
+  elif [ -f .env.example ]; then
     cp .env.example .env
     ENV_NEWLY_CREATED="1"
     echo "📝 已生成默认 .env 配置文件"
@@ -351,7 +478,7 @@ if [ ! -f .env ]; then
   fi
 fi
 
-echo "🔄 [2/4] 正在迁移已有容器环境变量并同步定时与快照配置..."
+echo "🔄 [3/4] 正在迁移已有容器环境变量并同步定时与快照配置..."
 HAS_PREV_CONTAINER="0"
 CONTAINER_ENV_DUMP=""
 if command -v docker >/dev/null 2>&1; then
@@ -414,40 +541,15 @@ CURRENT_SYNC_INTERVAL=$(get_env_var_from_file "GITHUB_SYNC_INTERVAL_MINUTES" ".e
 if is_empty_env_val "$CURRENT_SYNC_INTERVAL" || [ "$CURRENT_SYNC_INTERVAL" = "5" ] || [ "$CURRENT_SYNC_INTERVAL" = "15" ]; then
   upsert_env_var "GITHUB_SYNC_INTERVAL_MINUTES" "60" ".env"
 fi
-if is_empty_env_val "$(get_env_var_from_file "GITHUB_SNAPSHOT_URL" ".env")"; then
-  upsert_env_var "GITHUB_SNAPSHOT_URL" "${DEFAULT_SNAPSHOT_URL}" ".env"
+ACTIVE_SNAPSHOT_URL=$(get_env_var_from_file "GITHUB_SNAPSHOT_URL" ".env")
+if is_empty_env_val "${ACTIVE_SNAPSHOT_URL}"; then
+  ACTIVE_SNAPSHOT_URL="${DEFAULT_SNAPSHOT_URL}"
+  upsert_env_var "GITHUB_SNAPSHOT_URL" "${ACTIVE_SNAPSHOT_URL}" ".env"
 fi
 
-sync_settings_json "${REMOTE_DIR}/data/settings.json" "${ACTIVE_AUTO_UPDATE}" "${ACTIVE_UPDATE_TIMES}" "${ACTIVE_TIMEZONE}" "${DEFAULT_SNAPSHOT_URL}"
+sync_settings_json "${REMOTE_DIR}/data/settings.json" "${ACTIVE_AUTO_UPDATE}" "${ACTIVE_UPDATE_TIMES}" "${ACTIVE_TIMEZONE}" "${ACTIVE_SNAPSHOT_URL}"
 
-DEPS_FILE="${REMOTE_DIR}/package-lock.json"
-[ -f "${DEPS_FILE}" ] || DEPS_FILE="${REMOTE_DIR}/package.json"
-DEPS_HASH_FILE="${REMOTE_DIR}/data/.deps.sha256"
-CURRENT_DEPS_HASH=$(compute_file_hash "${DEPS_FILE}")
-STORED_DEPS_HASH=""
-if [ -f "${DEPS_HASH_FILE}" ]; then
-  STORED_DEPS_HASH=$(cat "${DEPS_HASH_FILE}" 2>/dev/null || true)
-fi
-
-if [ -n "${CURRENT_DEPS_HASH}" ] && [ -n "${STORED_DEPS_HASH}" ] && [ "${CURRENT_DEPS_HASH}" != "${STORED_DEPS_HASH}" ]; then
-  echo "📦 检测到依赖清单变更，已自动触发 Docker 基础镜像重建..."
-  FORCE_REBUILD="1"
-fi
-
-if [ "${FORCE_REBUILD}" = "1" ] || ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
-  echo "🔨 [3/4] 正在构建 Docker 基础镜像 ${IMAGE_NAME} ..."
-  docker build -t "${IMAGE_NAME}" .
-  if [ -n "${CURRENT_DEPS_HASH}" ]; then
-    printf '%s\n' "${CURRENT_DEPS_HASH}" > "${DEPS_HASH_FILE}"
-  fi
-else
-  echo "⚡ [3/4] 检测到已存在 ${IMAGE_NAME} 镜像且依赖未变化，跳过构建（目录挂载秒级热更新）..."
-  if [ -n "${CURRENT_DEPS_HASH}" ] && [ ! -f "${DEPS_HASH_FILE}" ]; then
-    printf '%s\n' "${CURRENT_DEPS_HASH}" > "${DEPS_HASH_FILE}"
-  fi
-fi
-
-echo "▶️ [4/4] 正在切换并启动 CoreFeed 容器 (支持健康检查失败自动回滚)..."
+echo "▶️ [4/4] 正在切换并启动 CoreFeed 容器 (支持启动/健康检查失败自动回滚)..."
 docker rm -f "${CONTAINER_NAME}-prev" news-aggregator 2>/dev/null || true
 
 if [ "${HAS_PREV_CONTAINER}" = "1" ]; then
@@ -455,58 +557,90 @@ if [ "${HAS_PREV_CONTAINER}" = "1" ]; then
   docker rename "${CONTAINER_NAME}" "${CONTAINER_NAME}-prev"
 fi
 
-docker run -d \
-  --name "${CONTAINER_NAME}" \
-  --restart unless-stopped \
-  --security-opt no-new-privileges:true \
-  -p "${APP_PORT}:3120" \
-  -e NODE_ENV=production \
-  -e TZ="${ACTIVE_TIMEZONE}" \
-  -e PORT=3120 \
-  --env-file "${REMOTE_DIR}/.env" \
-  -v "${REMOTE_DIR}/data:/app/data" \
-  -v "${REMOTE_DIR}/logs:/app/logs" \
-  -v "${REMOTE_DIR}/public:/app/public" \
-  -v "${REMOTE_DIR}/views:/app/views" \
-  -v "${REMOTE_DIR}/services:/app/services" \
-  -v "${REMOTE_DIR}/config:/app/config" \
-  -v "${REMOTE_DIR}/routes:/app/routes" \
-  -v "${REMOTE_DIR}/middleware:/app/middleware" \
-  -v "${REMOTE_DIR}/utils:/app/utils" \
-  -v "${REMOTE_DIR}/scripts:/app/scripts" \
-  -v "${REMOTE_DIR}/integrations:/app/integrations" \
-  -v "${REMOTE_DIR}/server.js:/app/server.js" \
-  "${IMAGE_NAME}"
+echo "📂 正在同步最新代码至 ${REMOTE_DIR} (备份旧代码用于回滚，清理旧代码目录并保留已有 data / logs / .env)..."
+if backup_code_tree "${REMOTE_DIR}" "${CODE_BACKUP_DIR}"; then
+  HAS_CODE_BACKUP="1"
+fi
+SYNC_OK="0"
+if sync_code_tree "${STAGE_CODE_DIR}" "${REMOTE_DIR}"; then
+  SYNC_OK="1"
+fi
+cleanup_stage
+
+RUN_OK="0"
+if [ "${SYNC_OK}" = "1" ]; then
+  if docker run -d \
+    --name "${CONTAINER_NAME}" \
+    --restart unless-stopped \
+    --security-opt no-new-privileges:true \
+    --log-opt max-size=10m \
+    --log-opt max-file=3 \
+    -p "${APP_PORT}:3120" \
+    -e NODE_ENV=production \
+    -e TZ="${ACTIVE_TIMEZONE}" \
+    -e PORT=3120 \
+    --env-file "${REMOTE_DIR}/.env" \
+    -v "${REMOTE_DIR}/data:/app/data" \
+    -v "${REMOTE_DIR}/logs:/app/logs" \
+    -v "${REMOTE_DIR}/public:/app/public:ro" \
+    -v "${REMOTE_DIR}/views:/app/views:ro" \
+    -v "${REMOTE_DIR}/services:/app/services:ro" \
+    -v "${REMOTE_DIR}/config:/app/config:ro" \
+    -v "${REMOTE_DIR}/routes:/app/routes:ro" \
+    -v "${REMOTE_DIR}/middleware:/app/middleware:ro" \
+    -v "${REMOTE_DIR}/utils:/app/utils:ro" \
+    -v "${REMOTE_DIR}/scripts:/app/scripts:ro" \
+    -v "${REMOTE_DIR}/integrations:/app/integrations:ro" \
+    -v "${REMOTE_DIR}/server.js:/app/server.js:ro" \
+    -v "${REMOTE_DIR}/package.json:/app/package.json:ro" \
+    "${IMAGE_NAME}"; then
+    RUN_OK="1"
+  fi
+fi
 
 HEALTHY="0"
-WAIT_COUNT="0"
-while [ "$WAIT_COUNT" -lt "$WAIT_RETRIES" ]; do
-  if check_health; then
-    HEALTHY="1"
-    break
-  fi
-  WAIT_COUNT=$((WAIT_COUNT + 1))
-  if [ "$WAIT_INTERVAL" != "0" ]; then
-    sleep "$WAIT_INTERVAL"
-  fi
-done
+if [ "${RUN_OK}" = "1" ]; then
+  WAIT_COUNT="0"
+  while [ "$WAIT_COUNT" -lt "$WAIT_RETRIES" ]; do
+    if check_health; then
+      HEALTHY="1"
+      break
+    fi
+    WAIT_COUNT=$((WAIT_COUNT + 1))
+    if [ "$WAIT_INTERVAL" != "0" ]; then
+      sleep "$WAIT_INTERVAL"
+    fi
+  done
+fi
 
-if [ "${HEALTHY}" != "1" ]; then
-  echo "❌ 新容器健康检查超时失败 (GET http://127.0.0.1:${APP_PORT}/api/health)，最近日志如下："
-  docker logs --tail 30 "${CONTAINER_NAME}" 2>&1 || true
+if [ "${RUN_OK}" != "1" ] || [ "${HEALTHY}" != "1" ]; then
+  if [ "${SYNC_OK}" != "1" ]; then
+    echo "❌ 同步最新代码目录失败，正在执行自动回滚..."
+  elif [ "${RUN_OK}" != "1" ]; then
+    echo "❌ 新容器启动失败 (docker run 返回非零退出码)，正在执行自动回滚..."
+  else
+    echo "❌ 新容器健康检查超时失败 (GET http://127.0.0.1:${APP_PORT}/api/health)，最近日志如下："
+    docker logs --tail 30 "${CONTAINER_NAME}" 2>&1 || true
+  fi
   docker rm -f "${CONTAINER_NAME}" 2>/dev/null || true
+  if [ "${HAS_CODE_BACKUP}" = "1" ] && [ -d "${CODE_BACKUP_DIR}" ]; then
+    echo "⏪ 正在恢复上一版本宿主代码目录 (${CODE_BACKUP_DIR}) ..."
+    restore_code_tree "${CODE_BACKUP_DIR}" "${REMOTE_DIR}"
+  fi
   if [ "${HAS_PREV_CONTAINER}" = "1" ]; then
     echo "⏪ 正在自动回滚至上一版本容器 ${CONTAINER_NAME}-prev ..."
     docker rename "${CONTAINER_NAME}-prev" "${CONTAINER_NAME}"
     docker start "${CONTAINER_NAME}"
     echo "✅ 已自动回滚并恢复旧版 CoreFeed 容器运行。"
   fi
+  rm -rf "${CODE_BACKUP_DIR:?}" 2>/dev/null || true
   exit 1
 fi
 
 if [ "${HAS_PREV_CONTAINER}" = "1" ]; then
   docker rm -f "${CONTAINER_NAME}-prev" 2>/dev/null || true
 fi
+rm -rf "${CODE_BACKUP_DIR:?}" 2>/dev/null || true
 
 if post_schedule_config; then
   echo "⏰ 已激活定时调度 (${ACTIVE_UPDATE_TIMES} ${ACTIVE_TIMEZONE}, enabled=${ACTIVE_AUTO_UPDATE})"
@@ -514,7 +648,7 @@ if post_schedule_config; then
     echo "🔄 已从 GitHub 快照分支 (${AG_GITHUB_BRANCH}/manifest.json) 强制同步最新中文精编要闻"
   fi
 else
-  sync_settings_json "${REMOTE_DIR}/data/settings.json" "${ACTIVE_AUTO_UPDATE}" "${ACTIVE_UPDATE_TIMES}" "${ACTIVE_TIMEZONE}" "${DEFAULT_SNAPSHOT_URL}"
+  sync_settings_json "${REMOTE_DIR}/data/settings.json" "${ACTIVE_AUTO_UPDATE}" "${ACTIVE_UPDATE_TIMES}" "${ACTIVE_TIMEZONE}" "${ACTIVE_SNAPSHOT_URL}"
 fi
 
 SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}')

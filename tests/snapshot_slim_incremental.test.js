@@ -12,7 +12,7 @@ const { execFileSync } = require('child_process');
 
 const config = require('../config');
 const stateManager = require('../services/state_manager');
-const { app, server, io, services } = require('../server');
+const { server, io, services } = require('../server');
 const {
     SNAPSHOT_SCHEMA_VERSION,
     computeSha256,
@@ -810,12 +810,18 @@ describe('CoreFeed v3.0 — Phase 3 Snapshot Slimming, Incremental Sync, Runtime
         assert.equal(homeRes.headers['content-encoding'], 'gzip', 'GET / must be gzip-compressed');
         assert.match(String(homeRes.headers.vary || ''), /accept-encoding/i);
         const homeHtml = zlib.gunzipSync(homeRes.body).toString('utf8');
-        const stateMatch = homeHtml.match(/window\.__INITIAL_STATE__\s*=\s*\{[\s\S]*?\n\s*\};/);
-        assert.ok(stateMatch, 'SSR HTML must embed window.__INITIAL_STATE__');
-        const vm = require('vm');
-        const sandbox = { window: {} };
-        vm.runInNewContext(stateMatch[0], sandbox);
-        const initialState = sandbox.window.__INITIAL_STATE__;
+        let initialState = null;
+        const jsonStateMatch = homeHtml.match(/<script\s+id=["']corefeed-initial-state["']\s+type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/i);
+        if (jsonStateMatch) {
+            initialState = JSON.parse(jsonStateMatch[1]);
+        } else {
+            const stateMatch = homeHtml.match(/window\.__INITIAL_STATE__\s*=\s*\{[\s\S]*?\n\s*\};/);
+            assert.ok(stateMatch, 'SSR HTML must embed initial state JSON block or window.__INITIAL_STATE__');
+            const vm = require('vm');
+            const sandbox = { window: {} };
+            vm.runInNewContext(stateMatch[0], sandbox);
+            initialState = sandbox.window.__INITIAL_STATE__;
+        }
         assert.equal(initialState.socialPulse.issues.length, 2);
         assert.equal(initialState.socialPulse.issues[0].clusters.length, 2, 'Latest issue in SSR must keep full clusters');
         assert.equal(initialState.socialPulse.issues[0]._summaryOnly, undefined);
@@ -943,6 +949,215 @@ describe('CoreFeed v3.0 — Phase 3 Snapshot Slimming, Incremental Sync, Runtime
             'sm:flex-row', 'sm:w-72', 'fixed', 'inset-0', 'z-50'
         ]) {
             assert.ok(cssHasClass(utilCls), `Expected self-hosted utility class .${utilCls} in utilities.css`);
+        }
+    });
+
+    it('7. v3.0 fetchRemoteSnapshot() manifest reassembly, single write of data/news.json, StateManager dirty tracking & etagCache cap', async () => {
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'corefeed-p3-v3fetch-'));
+        const basePayload = {
+            editionId: 'ed-deadbeef1234',
+            harvestId: 'hv-112233445566',
+            publishedAt: '2026-11-22T07:40:00.000Z',
+            lastUpdated: '2026-11-22T07:40:00.000Z',
+            publishedBy: 'v3-fallback-tester',
+            news: [createBloatedArticle(1), createBloatedArticle(2)],
+            allEnhancedNews: [createBloatedArticle(1), createBloatedArticle(2), createBloatedArticle(3)],
+            summaryArticle: {
+                title: 'v3.0 回退重组综述',
+                content: '### 宏观\n测试 fetchRemoteSnapshot() 重组 v3.0 分域快照 [NEWS_1]。'
+            },
+            socialPulse: {
+                updatedAt: '2026-11-22T07:15:00.000Z',
+                issues: [createSampleDigest('2026-11-22', 'v3Fetch')]
+            },
+            audioBroadcast: {
+                updatedAt: '2026-11-22T07:45:00.000Z',
+                tracks: {
+                    news: {
+                        fileName: 'briefing-news.mp3',
+                        title: '早间要闻精播',
+                        editionId: 'ed-deadbeef1234',
+                        sha256: 'b'.repeat(64),
+                        sizeBytes: 2048,
+                        durationSec: 120,
+                        chapters: []
+                    }
+                }
+            }
+        };
+        const artifacts = buildSnapshotArtifacts(basePayload);
+        let tamperNews = false;
+        let failOptionalDomains = false;
+        const v3Hits = { manifest: 0, news: 0, pulse: 0, audio: 0 };
+
+        const v3Server = http.createServer((req, res) => {
+            const urlPath = (req.url || '').split('?')[0];
+            if (urlPath.endsWith('/manifest.json')) {
+                v3Hits.manifest++;
+                if (req.headers['if-none-match'] === '"v3-m-1"') {
+                    res.writeHead(304, { ETag: '"v3-m-1"' });
+                    res.end();
+                    return;
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"v3-m-1"' });
+                res.end(artifacts.manifestJson);
+                return;
+            }
+            if (urlPath.endsWith('/news.json')) {
+                v3Hits.news++;
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(tamperNews ? JSON.stringify({ news: [{ id: 'bad', translatedTitle: '篡改' }] }) : artifacts.newsJson);
+                return;
+            }
+            if (urlPath.endsWith('/pulse.json')) {
+                v3Hits.pulse++;
+                if (failOptionalDomains) {
+                    res.writeHead(500, { 'Content-Type': 'text/plain' });
+                    res.end('pulse mirror error');
+                    return;
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(artifacts.pulseJson);
+                return;
+            }
+            if (urlPath.endsWith('/audio.json')) {
+                v3Hits.audio++;
+                if (failOptionalDomains) {
+                    res.writeHead(500, { 'Content-Type': 'text/plain' });
+                    res.end('audio mirror error');
+                    return;
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(artifacts.audioJson);
+                return;
+            }
+            if (urlPath.endsWith('/legacy-latest.json')) {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    version: '2.0',
+                    publishedAt: '2026-11-22T07:00:00.000Z',
+                    news: [createBloatedArticle(9)]
+                }));
+                return;
+            }
+            res.writeHead(404);
+            res.end();
+        });
+
+        await new Promise((r, j) => v3Server.listen(0, '127.0.0.1', (e) => (e ? j(e) : r())));
+        const v3Base = `http://127.0.0.1:${v3Server.address().port}/alanhsun/CoreFeed/ag-snapshot`;
+
+        try {
+            const mgr = new GitHubSyncManager(services, io, stateManager, {
+                syncStateFile: path.join(tmpRoot, 'sync_state.json'),
+                maxEtagCacheEntries: 3
+            });
+
+            // 7a. fetchRemoteSnapshot() against v3.0 manifest.json reassembles all domains with SHA-256 verification
+            const v3Res = await mgr.fetchRemoteSnapshot(`${v3Base}/manifest.json`, { force: true });
+            assert.equal(v3Res.viaManifest, true);
+            assert.equal(v3Res.data.editionId, 'ed-deadbeef1234');
+            assert.equal(v3Res.data.news.length, 2);
+            assert.equal(v3Res.data.extraPoolNews.length, 1);
+            assert.equal(v3Res.data.summaryArticle.title, 'v3.0 回退重组综述');
+            assert.equal(v3Res.data.socialPulse.issueCount, 1);
+            assert.equal(v3Res.data.audioBroadcast.trackCount, 1);
+
+            // 7b. SHA-256 tamper during fetchRemoteSnapshot() is rejected
+            tamperNews = true;
+            await assert.rejects(
+                () => mgr.fetchRemoteSnapshot(`${v3Base}/manifest.json`, { force: true }),
+                (err) => err.code === 'SHA_MISMATCH'
+            );
+            tamperNews = false;
+
+            // 7c. Legacy single-file latest.json still works seamlessly
+            const legacyRes = await mgr.fetchRemoteSnapshot(`${v3Base}/legacy-latest.json`, { force: true });
+            assert.equal(legacyRes.viaManifest, undefined);
+            assert.equal(legacyRes.data.news.length, 1);
+            assert.equal(legacyRes.data.news[0].id, 'slim-art-9');
+
+            // 7d. Single write of data/news.json with editionId, harvestId, and exact publishedAt
+            let saveLocalCalls = 0;
+            const origSaveLocal = services.newsService.saveLocalData.bind(services.newsService);
+            services.newsService.saveLocalData = async (...args) => {
+                saveLocalCalls++;
+                return origSaveLocal(...args);
+            };
+            try {
+                await applySnapshotToRouter(v3Res.data, {
+                    stateManager,
+                    newsAgentService: services.newsAgentService,
+                    newsService: services.newsService,
+                    audioBroadcastService: services.audioBroadcastService,
+                    io,
+                    syncAudioFiles: false
+                });
+            } finally {
+                services.newsService.saveLocalData = origSaveLocal;
+            }
+            assert.equal(saveLocalCalls, 1, 'applySnapshotToRouter must write data/news.json strictly once (zero double-write)');
+            const savedNewsDoc = JSON.parse(fs.readFileSync(config.storage.newsFile, 'utf8'));
+            assert.equal(savedNewsDoc.editionId, 'ed-deadbeef1234');
+            assert.equal(savedNewsDoc.harvestId, 'hv-112233445566');
+            assert.equal(savedNewsDoc.lastUpdated, '2026-11-22T07:40:00.000Z');
+
+            // 7e. StateManager dirty tracking skips no-op writes under { onlyIfDirty: true }
+            const testStatePath = path.join(tmpRoot, 'state_dirty_test.json');
+            stateManager.updateNewsData([createBloatedArticle(1)], [createBloatedArticle(1)], '2026-11-22T08:00:00.000Z');
+            assert.equal(stateManager.isDirty(), true);
+            const wroteFirst = await stateManager.saveToFile(testStatePath, { onlyIfDirty: true });
+            assert.equal(wroteFirst, true);
+            assert.equal(stateManager.isDirty(), false);
+            const mtimeBefore = fs.statSync(testStatePath).mtimeMs;
+            const wroteSecond = await stateManager.saveToFile(testStatePath, { onlyIfDirty: true });
+            assert.equal(wroteSecond, false, 'Clean StateManager must skip no-op disk write when onlyIfDirty=true');
+            assert.equal(fs.statSync(testStatePath).mtimeMs, mtimeBefore);
+
+            stateManager.set('lastPublishedBy', 'dirty-check', false);
+            assert.equal(stateManager.isDirty(), true);
+            assert.equal(await stateManager.saveToFile(testStatePath, { onlyIfDirty: true }), true);
+            assert.equal(stateManager.isDirty(), false);
+
+            // 7f. etagCache enforces configured maxEtagCacheEntries cap
+            for (let i = 1; i <= 6; i++) {
+                mgr._setEtagCache(`https://example.com/${i}`, { etag: `"e-${i}"` });
+            }
+            assert.equal(mgr.etagCache.size, 3);
+            assert.equal(mgr.etagCache.has('https://example.com/1'), false);
+            assert.equal(mgr.etagCache.has('https://example.com/6'), true);
+
+            // 7g. fetchRemoteSnapshot() 304 early-return skips redundant domain JSON downloads
+            const mgr304 = new GitHubSyncManager(services, io, stateManager, {
+                syncStateFile: path.join(tmpRoot, 'sync_state_304.json')
+            });
+            const warmRes = await mgr304.fetchRemoteSnapshot(`${v3Base}/manifest.json`, { useEtag: true, force: false });
+            assert.equal(warmRes.notModified, false);
+            assert.equal(warmRes.viaManifest, true);
+            const newsBefore304 = v3Hits.news;
+            const pulseBefore304 = v3Hits.pulse;
+            const audioBefore304 = v3Hits.audio;
+
+            const cached304Res = await mgr304.fetchRemoteSnapshot(`${v3Base}/manifest.json`, { useEtag: true, force: false });
+            assert.equal(cached304Res.notModified, true);
+            assert.equal(v3Hits.news, newsBefore304, '304 manifest response must NOT re-download news.json');
+            assert.equal(v3Hits.pulse, pulseBefore304, '304 manifest response must NOT re-download pulse.json');
+            assert.equal(v3Hits.audio, audioBefore304, '304 manifest response must NOT re-download audio.json');
+
+            // 7h. fetchRemoteSnapshot() degrades gracefully when optional pulse.json / audio.json fail
+            failOptionalDomains = true;
+            try {
+                const degradedRes = await mgr304.fetchRemoteSnapshot(`${v3Base}/manifest.json`, { force: true });
+                assert.equal(degradedRes.viaManifest, true);
+                assert.equal(degradedRes.data.news.length, 2, 'Mandatory news.json must still succeed when optional domains fail');
+                assert.equal(degradedRes.data.socialPulse, undefined);
+                assert.equal(degradedRes.data.audioBroadcast, undefined);
+            } finally {
+                failOptionalDomains = false;
+            }
+        } finally {
+            await new Promise((r) => v3Server.close(() => r()));
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
         }
     });
 });

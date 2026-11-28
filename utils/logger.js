@@ -1,25 +1,76 @@
 /**
- * 聚核 CoreFeed v2.0 — 统一结构化日志输出工具 (utils/logger.js)
+ * 聚核 CoreFeed v3.0 — 统一结构化日志输出工具 (utils/logger.js)
  */
 const chalk = require('chalk');
 
+const LOG_LEVELS = {
+    error: 0,
+    warn: 1,
+    success: 2,
+    info: 3,
+    debug: 4
+};
+
+function normalizeLogLevel(rawLevel) {
+    const norm = String(rawLevel || 'info').trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(LOG_LEVELS, norm) ? norm : 'info';
+}
+
+function isConsoleLoggingEnabled() {
+    const raw = process.env.LOG_TO_CONSOLE;
+    if (raw === undefined || raw === null || String(raw).trim() === '') {
+        return true;
+    }
+    const norm = String(raw).trim().toLowerCase();
+    return !(norm === 'false' || norm === '0' || norm === 'no');
+}
+
+function safeJsonStringify(value) {
+    const seen = new WeakSet();
+    try {
+        return JSON.stringify(value, (_key, val) => {
+            if (val instanceof Error) {
+                return {
+                    name: val.name,
+                    message: val.message,
+                    ...(val.code ? { code: val.code } : {})
+                };
+            }
+            if (typeof val === 'bigint') {
+                return val.toString();
+            }
+            if (val && typeof val === 'object') {
+                if (seen.has(val)) {
+                    return '[Circular]';
+                }
+                seen.add(val);
+            }
+            return val;
+        });
+    } catch (_) {
+        try {
+            return String(value);
+        } catch (_err) {
+            return '[Unserializable]';
+        }
+    }
+}
+
 class Logger {
     constructor() {
-        this.logLevel = process.env.LOG_LEVEL || 'info';
-        this.logLevels = {
-            error: 0,
-            warn: 1,
-            success: 2,
-            info: 3,
-            debug: 4
-        };
+        this.logLevels = LOG_LEVELS;
+        this.logLevel = normalizeLogLevel(process.env.LOG_LEVEL);
     }
 
     /**
      * 检查日志级别是否应该输出
      */
     shouldLog(level) {
-        return this.logLevels[level] <= this.logLevels[this.logLevel];
+        if (!isConsoleLoggingEnabled()) return false;
+        const activeLevel = normalizeLogLevel(this.logLevel);
+        const msgLevel = this.logLevels[String(level || '').trim().toLowerCase()];
+        if (msgLevel === undefined) return false;
+        return msgLevel <= this.logLevels[activeLevel];
     }
 
     /**
@@ -44,16 +95,16 @@ class Logger {
 
         let message = `${chalk.gray(`[${timestamp}] `)}${moduleColor(moduleStr)}${levelColors[level](levelStr)}${actionColor(action)}`;
 
-        if (details) {
+        if (details !== null && details !== undefined && details !== '') {
             let detailsStr;
             if (typeof details === 'object') {
                 if (details instanceof Error) {
                     detailsStr = details.message;
                 } else {
-                    detailsStr = JSON.stringify(details);
+                    detailsStr = safeJsonStringify(details);
                 }
             } else {
-                detailsStr = details;
+                detailsStr = String(details);
             }
             message += ` - ${detailsColor(detailsStr)}`;
         }
@@ -105,6 +156,7 @@ class Logger {
      * 服务器启动横幅日志
      */
     startup(port, host) {
+        if (!isConsoleLoggingEnabled()) return;
         console.log(chalk.green.bold('\n🚀 聚核 CoreFeed 新闻聚合服务已启动'));
         console.log(chalk.white(`   - 本地访问:   http://localhost:${port}`));
         console.log(chalk.white(`   - 网络访问:   http://${host}:${port}`));
@@ -114,5 +166,8 @@ class Logger {
 }
 
 const logger = new Logger();
+logger.Logger = Logger;
+logger.safeJsonStringify = safeJsonStringify;
+logger.normalizeLogLevel = normalizeLogLevel;
 
 module.exports = logger;

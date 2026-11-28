@@ -5,7 +5,7 @@
 export const heroCarouselMethods = {
     startHeroCarousel() {
         this.stopHeroCarousel();
-        this.initHeroTouchGestures();
+        this.bindHeroCarouselEvents();
         this.syncHeroPauseButtonUi();
         if (this.heroSlideCount <= 1 || this.heroCarouselUserPaused) return;
         if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -29,7 +29,23 @@ export const heroCarouselMethods = {
         this.heroCarouselPaused = true;
     },
 
-    resumeHeroCarousel() {
+    resumeHeroCarousel(options = {}) {
+        if (typeof document !== 'undefined') {
+            const modal = document.getElementById('fullTextModal');
+            if (modal && !modal.classList.contains('hidden')) {
+                return;
+            }
+            const carousel = document.getElementById('heroCarousel');
+            if (carousel) {
+                if (!options.leavingCarouselFocus) {
+                    const activeEl = document.activeElement;
+                    if (activeEl && carousel.contains(activeEl)) return;
+                }
+                if (!options.leavingCarouselHover && typeof carousel.matches === 'function' && carousel.matches(':hover')) {
+                    return;
+                }
+            }
+        }
         this.heroCarouselPaused = false;
     },
 
@@ -55,6 +71,22 @@ export const heroCarouselMethods = {
                 icon.className = paused ? 'fa-solid fa-play' : 'fa-solid fa-pause';
             }
         });
+    },
+
+    bindHeroCarouselEvents() {
+        const carousel = document.getElementById('heroCarousel');
+        if (!carousel) return;
+        if (carousel.dataset.eventsBound !== '1') {
+            carousel.dataset.eventsBound = '1';
+            carousel.addEventListener('mouseenter', () => this.pauseHeroCarousel());
+            carousel.addEventListener('mouseleave', () => this.resumeHeroCarousel({ leavingCarouselHover: true }));
+            carousel.addEventListener('focusin', () => this.pauseHeroCarousel());
+            carousel.addEventListener('focusout', (e) => {
+                if (e.relatedTarget && carousel.contains(e.relatedTarget)) return;
+                this.resumeHeroCarousel({ leavingCarouselFocus: true });
+            });
+        }
+        this.initHeroTouchGestures();
     },
 
     initHeroTouchGestures() {
@@ -96,12 +128,38 @@ export const heroCarouselMethods = {
         const carousel = document.getElementById('heroCarousel');
         if (!carousel) return;
 
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const focusedStepAction = (
+            manual &&
+            activeEl &&
+            typeof activeEl.closest === 'function' &&
+            carousel.contains(activeEl) &&
+            activeEl.closest('.hero-carousel-slide') &&
+            (activeEl.dataset?.action === 'prev-hero-slide' || activeEl.dataset?.action === 'next-hero-slide')
+        ) ? activeEl.dataset.action : '';
+
+        let activeSlideEl = null;
         const slides = carousel.querySelectorAll('.hero-carousel-slide');
         slides.forEach((slide, idx) => {
             const active = idx === normalized;
             slide.classList.toggle('is-active', active);
             slide.setAttribute('aria-hidden', active ? 'false' : 'true');
+            if (active) {
+                slide.removeAttribute('inert');
+                if ('inert' in slide) slide.inert = false;
+                activeSlideEl = slide;
+            } else {
+                slide.setAttribute('inert', '');
+                if ('inert' in slide) slide.inert = true;
+            }
         });
+
+        if (focusedStepAction && activeSlideEl) {
+            const nextFocusBtn = activeSlideEl.querySelector(`[data-action="${focusedStepAction}"]`);
+            if (nextFocusBtn && typeof nextFocusBtn.focus === 'function') {
+                nextFocusBtn.focus({ preventScroll: true });
+            }
+        }
 
         const dockItems = carousel.querySelectorAll('.hero-dock-item');
         dockItems.forEach((btn, idx) => {
@@ -137,8 +195,8 @@ export const heroCarouselMethods = {
                         <button type="button"
                                 role="tab"
                                 aria-selected="${active ? 'true' : 'false'}"
+                                data-action="go-hero-slide"
                                 data-dock-index="${hIdx}"
-                                onclick="app.goToHeroSlide(${hIdx})"
                                 class="hero-dock-item ${active ? 'is-active' : ''}">
                             <div class="hero-dock-meta">
                                 <span class="hero-dock-num">${hNum}</span>
@@ -156,9 +214,7 @@ export const heroCarouselMethods = {
             <section id="heroCarousel"
                      class="news-card news-card--lead hero-carousel bento-span-12"
                      aria-roledescription="carousel"
-                     aria-label="重点要闻轮播"
-                     onmouseenter="app.pauseHeroCarousel()"
-                     onmouseleave="app.resumeHeroCarousel()">
+                     aria-label="重点要闻轮播">
                 <div class="hero-carousel-track">
                     ${slidesHtml}
                 </div>
@@ -198,11 +254,12 @@ export const heroCarouselMethods = {
         const safeItemUrl = this.safeHttpUrl(item.url, '#');
         const active = slideIdx === 0;
         const isUserPaused = Boolean(this.heroCarouselUserPaused);
+        const escapedCardUrl = this.escapeHtml(item.url || '');
 
         return `
             <article class="hero-carousel-slide ${active ? 'is-active' : ''}"
                      data-slide-index="${slideIdx}"
-                     aria-hidden="${active ? 'false' : 'true'}">
+                     aria-hidden="${active ? 'false' : 'true'}"${active ? '' : ' inert'}>
                 <div class="hero-slide-top">
                     <div class="card-meta-header">
                         <div class="card-meta-left">
@@ -214,14 +271,14 @@ export const heroCarouselMethods = {
                             <span class="card-taxonomy-pill">${this.escapeHtml(metaBadgeText)}</span>
                             ${totalHero > 1 ? `
                                 <div class="hero-step-controls" role="group" aria-label="切换重点要闻">
-                                    <button type="button" class="hero-step-btn" onclick="app.prevHeroSlide()" aria-label="上一条要闻" title="上一条要闻">
+                                    <button type="button" class="hero-step-btn" data-action="prev-hero-slide" aria-label="上一条要闻" title="上一条要闻">
                                         <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
                                     </button>
                                     <span class="hero-step-counter tabular-nums">${slideIdx + 1} / ${totalHero}</span>
-                                    <button type="button" class="hero-step-btn" onclick="app.nextHeroSlide()" aria-label="下一条要闻" title="下一条要闻">
+                                    <button type="button" class="hero-step-btn" data-action="next-hero-slide" aria-label="下一条要闻" title="下一条要闻">
                                         <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
                                     </button>
-                                    <button type="button" class="hero-step-btn hero-pause-btn" onclick="app.toggleHeroCarouselPause()" aria-pressed="${isUserPaused ? 'true' : 'false'}" aria-label="${isUserPaused ? '继续自动轮播' : '暂停自动轮播'}" title="${isUserPaused ? '继续自动轮播' : '暂停自动轮播'}">
+                                    <button type="button" class="hero-step-btn hero-pause-btn" data-action="toggle-hero-pause" aria-pressed="${isUserPaused ? 'true' : 'false'}" aria-label="${isUserPaused ? '继续自动轮播' : '暂停自动轮播'}" title="${isUserPaused ? '继续自动轮播' : '暂停自动轮播'}">
                                         <i class="fa-solid ${isUserPaused ? 'fa-play' : 'fa-pause'}" aria-hidden="true"></i>
                                     </button>
                                 </div>
@@ -230,19 +287,18 @@ export const heroCarouselMethods = {
                     </div>
 
                     <div class="lead-bento-inner has-media card-body-trigger"
-                         role="button"
-                         tabindex="0"
                          title="点击查看原文全文中文翻译"
-                         data-card-url="${this.escapeHtml(item.url || '')}">
+                         data-card-url="${escapedCardUrl}">
                         <div class="card-cover block ${imageUrl ? '' : 'is-fallback'}" data-cat="${this.escapeHtml(category)}">
                             ${imageUrl ? `
                                 <img src="${this.escapeHtml(displayImgSrc)}"
                                      data-raw-src="${this.escapeHtml(imageUrl)}"
                                      alt="${this.escapeHtml(title)}"
-                                     loading="lazy"
+                                     loading="${slideIdx === 0 ? 'eager' : 'lazy'}"
+                                     ${slideIdx === 0 ? 'fetchpriority="high"' : ''}
+                                     decoding="async"
                                      referrerpolicy="no-referrer"
-                                     class="card-cover-img"
-                                     onerror="if(!this.dataset.retried && this.dataset.rawSrc && this.src !== this.dataset.rawSrc){this.dataset.retried='1';this.src=this.dataset.rawSrc;}else{this.parentElement.classList.add('is-fallback');this.remove();}" />
+                                     class="card-cover-img" />
                             ` : ''}
                             <div class="card-cover-fallback">
                                 <div class="fallback-plate-top">
@@ -273,7 +329,7 @@ export const heroCarouselMethods = {
 
                             <div>
                                 <h3 class="card-title">
-                                    <span class="card-title-link">${this.escapeHtml(title)}</span>
+                                    <button type="button" class="card-title-trigger" data-action="open-article" data-card-url="${escapedCardUrl}">${this.escapeHtml(title)}</button>
                                 </h3>
                                 ${originalTitle ? `<p class="card-subtitle-en line-clamp-2" title="${this.escapeHtml(originalTitle)}">${this.escapeHtml(originalTitle)}</p>` : ''}
                             </div>

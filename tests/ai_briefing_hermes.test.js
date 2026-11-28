@@ -8,25 +8,80 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const { promisify } = require('util');
-const { execFile, execFileSync } = require('child_process');
+const { execFile, execFileSync, spawnSync } = require('child_process');
 const execFileAsync = promisify(execFile);
 
 process.env.NODE_ENV = 'test';
 
-const { app, server, io, services } = require('../server');
+const { server, io, services } = require('../server');
 const stateManager = require('../services/state_manager');
 const { publishSnapshotToGitHub } = require('../utils/github_sync');
 const {
     extractSpokenSourceName,
     cleanTextForTts,
-    splitIntoTtsSegments,
     buildAiBriefing
 } = require('../utils/briefing_formatter');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CLI_SCRIPT = path.join(ROOT_DIR, 'integrations', 'hermes-skill', 'corefeed-news', 'scripts', 'corefeed_cli.py');
 const INSTALL_SCRIPT = path.join(ROOT_DIR, 'integrations', 'hermes-skill', 'install.sh');
+const INSTALL_PS1 = path.join(ROOT_DIR, 'integrations', 'hermes-skill', 'install.ps1');
 const SKILL_MD = path.join(ROOT_DIR, 'integrations', 'hermes-skill', 'corefeed-news', 'SKILL.md');
+
+function resolvePythonBinary() {
+    const candidates = [
+        { command: 'python3', prefixArgs: [] },
+        { command: 'python', prefixArgs: [] },
+        ...(process.platform === 'win32' ? [{ command: 'py', prefixArgs: ['-3'] }] : [])
+    ];
+    for (const cand of candidates) {
+        const probe = spawnSync(cand.command, [...cand.prefixArgs, '--version'], {
+            encoding: 'utf8',
+            windowsHide: true
+        });
+        if (
+            !probe.error &&
+            probe.status === 0 &&
+            probe.status !== 9009 &&
+            /Python\s+3\./i.test(`${probe.stdout || ''} ${probe.stderr || ''}`)
+        ) {
+            return cand;
+        }
+    }
+    throw new Error('No working Python 3 interpreter found in PATH (tried python3, python, py -3)');
+}
+
+function resolvePosixShell() {
+    const candidates = process.platform === 'win32'
+        ? [
+            path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin', 'sh.exe'),
+            path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'sh.exe'),
+            'C:\\Program Files\\Git\\bin\\sh.exe',
+            'C:\\Program Files\\Git\\usr\\bin\\sh.exe',
+            'sh'
+        ]
+        : ['sh', '/bin/sh'];
+    const seen = new Set();
+    for (const cand of candidates) {
+        if (!cand || seen.has(cand)) continue;
+        seen.add(cand);
+        if (cand !== 'sh' && !fs.existsSync(cand)) continue;
+        const probe = spawnSync(cand, ['-c', 'exit 0'], { encoding: 'utf8', windowsHide: true });
+        if (!probe.error && probe.status === 0) {
+            return cand;
+        }
+    }
+    throw new Error('No working POSIX sh binary found');
+}
+
+function hasBinary(binName) {
+    const probe = spawnSync(binName, ['-c', 'exit 0'], { encoding: 'utf8', windowsHide: true });
+    return !probe.error && probe.status === 0;
+}
+
+function toPosixShellPath(filePath) {
+    return process.platform === 'win32' ? filePath.replace(/\\/g, '/') : filePath;
+}
 
 const SAMPLE_PUBLISHED_AT = '2026-11-14T00:30:00.000Z';
 const SAMPLE_NEWS = [
@@ -352,12 +407,15 @@ describe('CoreFeed v2.0 — AI Briefing API & Hermes × Open-XiaoAI Bridge Integ
             delete childEnv.COREFEED_BASE_URL;
             delete childEnv.OPENXIAOAI_BASE_URL;
 
+            const shBin = resolvePosixShell();
+            const pyBin = resolvePythonBinary();
+
             // 4c. Run install.sh into temporary HERMES_HOME
             await execFileAsync(
-                'sh',
+                shBin,
                 [
-                    INSTALL_SCRIPT,
-                    `--hermes-home=${tmpHermesHome}`,
+                    toPosixShellPath(INSTALL_SCRIPT),
+                    `--hermes-home=${toPosixShellPath(tmpHermesHome)}`,
                     `--corefeed-url=${baseUrl}`,
                     `--xiaoai-url=${mockBridgeUrl}`,
                     '--skip-check'
@@ -372,7 +430,7 @@ describe('CoreFeed v2.0 — AI Briefing API & Hermes × Open-XiaoAI Bridge Integ
             assert.ok(envText.includes(`OPENXIAOAI_BASE_URL="${mockBridgeUrl}"`));
 
             // 4d. Text query via LAN (no speaker calls!)
-            const { stdout: queryOut } = await execFileAsync('python3', [installedCli, 'query', '--limit', '2'], {
+            const { stdout: queryOut } = await execFileAsync(pyBin.command, [...pyBin.prefixArgs, installedCli, 'query', '--limit', '2'], {
                 env: childEnv,
                 encoding: 'utf8'
             });
@@ -380,7 +438,7 @@ describe('CoreFeed v2.0 — AI Briefing API & Hermes × Open-XiaoAI Bridge Integ
             assert.equal(bridgeCalls.length, 0, 'Text query must NEVER trigger speaker HTTP calls');
 
             // 4e. Oral short reply for open-xiaoai-bridge auto-TTS mode
-            const { stdout: oralRaw } = await execFileAsync('python3', [installedCli, 'query', '--oral', '--max-chars', '200'], {
+            const { stdout: oralRaw } = await execFileAsync(pyBin.command, [...pyBin.prefixArgs, installedCli, 'query', '--oral', '--max-chars', '200'], {
                 env: childEnv,
                 encoding: 'utf8'
             });
@@ -391,8 +449,9 @@ describe('CoreFeed v2.0 — AI Briefing API & Hermes × Open-XiaoAI Bridge Integ
 
             // 4f. LAN unreachable -> automatic GitHub snapshot failover
             const { stdout: failoverRaw } = await execFileAsync(
-                'python3',
+                pyBin.command,
                 [
+                    ...pyBin.prefixArgs,
                     installedCli,
                     'query',
                     '--corefeed-url',
@@ -414,8 +473,8 @@ describe('CoreFeed v2.0 — AI Briefing API & Hermes × Open-XiaoAI Bridge Integ
             bridgeCalls.length = 0;
             doubaoEnabled = false;
             const { stdout: speakOut1 } = await execFileAsync(
-                'python3',
-                [installedCli, 'speak', '--limit', '3', '--segment-chars', '120'],
+                pyBin.command,
+                [...pyBin.prefixArgs, installedCli, 'speak', '--limit', '3', '--segment-chars', '120'],
                 { env: childEnv, encoding: 'utf8' }
             );
             assert.ok(speakOut1.includes('引擎=xiaoai'));
@@ -428,8 +487,8 @@ describe('CoreFeed v2.0 — AI Briefing API & Hermes × Open-XiaoAI Bridge Integ
             doubaoEnabled = true;
             simulateInterruptOnFirstSegment = true;
             const { stdout: speakInterruptedOut } = await execFileAsync(
-                'python3',
-                [installedCli, 'speak', '--limit', '3', '--segment-chars', '100', '--speaker', 'zh_female_vv_uranus_bigtts'],
+                pyBin.command,
+                [...pyBin.prefixArgs, installedCli, 'speak', '--limit', '3', '--segment-chars', '100', '--speaker', 'zh_female_vv_uranus_bigtts'],
                 { env: childEnv, encoding: 'utf8' }
             );
             assert.ok(speakInterruptedOut.includes('被语音打断'));
@@ -439,13 +498,13 @@ describe('CoreFeed v2.0 — AI Briefing API & Hermes × Open-XiaoAI Bridge Integ
 
             // 4i. Stop command & Status command
             simulateInterruptOnFirstSegment = false;
-            const { stdout: stopOut } = await execFileAsync('python3', [installedCli, 'stop'], { env: childEnv, encoding: 'utf8' });
+            const { stdout: stopOut } = await execFileAsync(pyBin.command, [...pyBin.prefixArgs, installedCli, 'stop'], { env: childEnv, encoding: 'utf8' });
             assert.ok(stopOut.includes('停止当前新闻播报'));
             assert.ok(bridgeCalls.some(c => c.url === '/api/interrupt'));
 
             const { stdout: statusRaw } = await execFileAsync(
-                'python3',
-                [installedCli, 'status', '--github-base', `${mockBridgeUrl}/ag-snapshot`, '--json'],
+                pyBin.command,
+                [...pyBin.prefixArgs, installedCli, 'status', '--github-base', `${mockBridgeUrl}/ag-snapshot`, '--json'],
                 { env: childEnv, encoding: 'utf8' }
             );
             const statusJson = JSON.parse(statusRaw);
@@ -459,11 +518,13 @@ describe('CoreFeed v2.0 — AI Briefing API & Hermes × Open-XiaoAI Bridge Integ
     });
 
     it('5. PowerShell-safe single-line SSH/PS1 install contract & Docker Hermes container mount auto-sync', async () => {
-        await execFileAsync('sh', ['-n', INSTALL_SCRIPT]);
-        await execFileAsync('dash', ['-n', INSTALL_SCRIPT]);
+        const shBin = resolvePosixShell();
+        await execFileAsync(shBin, ['-n', toPosixShellPath(INSTALL_SCRIPT)]);
+        if (hasBinary('dash')) {
+            await execFileAsync('dash', ['-n', INSTALL_SCRIPT]);
+        }
 
-        const ps1Path = path.join(ROOT_DIR, 'integrations', 'hermes-skill', 'install.ps1');
-        assert.equal(fs.existsSync(ps1Path), true, 'install.ps1 must exist for native Windows PowerShell');
+        assert.equal(fs.existsSync(INSTALL_PS1), true, 'install.ps1 must exist for native Windows PowerShell');
 
         const readmeText = fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
         const expectedHermesSsh = 'ssh root@<YOUR_SERVER_IP> "wget -qO /tmp/cf-hermes.sh https://raw.githubusercontent.com/alanhsun/CoreFeed/main/integrations/hermes-skill/install.sh && sh /tmp/cf-hermes.sh --corefeed-url http://<YOUR_SERVER_IP>:3120 --xiaoai-url http://<YOUR_SERVER_IP>:9092 && rm -f /tmp/cf-hermes.sh"';
@@ -484,6 +545,7 @@ describe('CoreFeed v2.0 — AI Briefing API & Hermes × Open-XiaoAI Bridge Integ
             fs.mkdirSync(mockBin, { recursive: true });
 
             const mockDockerPath = path.join(mockBin, 'docker');
+            const mountedPosix = toPosixShellPath(dockerMountedHermes);
             fs.writeFileSync(
                 mockDockerPath,
                 `#!/bin/sh
@@ -492,7 +554,7 @@ if [ "$1" = "ps" ]; then
   exit 0
 fi
 if [ "$1" = "inspect" ]; then
-  echo "${dockerMountedHermes} | /opt/data"
+  echo "${mountedPosix} | /opt/data"
   exit 0
 fi
 exit 0
@@ -501,9 +563,9 @@ exit 0
             );
 
             await execFileAsync(
-                'sh',
+                shBin,
                 [
-                    INSTALL_SCRIPT,
+                    toPosixShellPath(INSTALL_SCRIPT),
                     '--corefeed-url',
                     'http://10.10.20.10:3120',
                     '--xiaoai-url',
@@ -513,9 +575,9 @@ exit 0
                 {
                     env: {
                         ...process.env,
-                        HOME: hostRootHome,
-                        HERMES_HOME: path.join(hostRootHome, '.hermes'),
-                        PATH: `${mockBin}:${process.env.PATH}`
+                        HOME: toPosixShellPath(hostRootHome),
+                        HERMES_HOME: toPosixShellPath(path.join(hostRootHome, '.hermes')),
+                        PATH: `${mockBin}${path.delimiter}${process.env.PATH}`
                     },
                     encoding: 'utf8'
                 }
@@ -529,6 +591,243 @@ exit 0
             const mountedEnv = fs.readFileSync(path.join(dockerMountedHermes, '.env'), 'utf8');
             assert.ok(mountedEnv.includes('COREFEED_BASE_URL="http://10.10.20.10:3120"'));
             assert.ok(mountedEnv.includes('OPENXIAOAI_BASE_URL="http://10.10.20.10:9092"'));
+        } finally {
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('6. Regression: corefeed_cli.py .env COREFEED_REPO + ghfast mirror + decimal TTS, install.sh ENVIRON safety, and install.ps1 fork/LAN/escaping', async () => {
+        const pyBin = resolvePythonBinary();
+        const shBin = resolvePosixShell();
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'corefeed-hermes-reg-'));
+
+        try {
+            // 6a. corefeed_cli.py honors COREFEED_REPO & AG_GITHUB_BRANCH loaded via load_dotenv_files(),
+            // converts decimals to 点 in clean_inline_tts(), and supports ghfast.top fallback mirror
+            const hermesHome = path.join(tmpRoot, 'hermes');
+            fs.mkdirSync(hermesHome, { recursive: true });
+            fs.writeFileSync(
+                path.join(hermesHome, '.env'),
+                'COREFEED_REPO="forkorg/CustomCoreFeed"\nAG_GITHUB_BRANCH="snap-v3"\n',
+                'utf8'
+            );
+
+            const pyCheck = `
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("corefeed_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# Before load_dotenv_files(), env has no COREFEED_REPO -> default repo
+assert mod.get_default_github_snapshot_base() == "https://raw.githubusercontent.com/alanhsun/CoreFeed/ag-snapshot"
+
+mod.load_dotenv_files()
+expected = "https://raw.githubusercontent.com/forkorg/CustomCoreFeed/snap-v3"
+assert mod.get_default_github_snapshot_base() == expected, f"got {mod.get_default_github_snapshot_base()}"
+assert mod.DEFAULT_GITHUB_SNAPSHOT_BASE == expected, f"module attr got {mod.DEFAULT_GITHUB_SNAPSHOT_BASE}"
+
+# Decimal conversion in clean_inline_tts
+cleaned = mod.clean_inline_tts("GDP增长3.5%，总规模达1.25万亿元 [NEWS_1]")
+assert "3点5%" in cleaned and "1点25万亿元" in cleaned, f"unexpected cleaned TTS: {cleaned}"
+
+# ghfast.top mirror fallback candidate ordering
+cands = mod._build_github_url_candidates(f"{expected}/briefing.json")
+assert cands == [f"{expected}/briefing.json", f"https://ghfast.top/{expected}/briefing.json"], f"got {cands}"
+
+# Verify fetch_briefing_with_failover falls back to ghfast.top when direct raw.githubusercontent.com fails
+tried = []
+def fake_http_json(url, method="GET", payload=None, timeout=6.0):
+    tried.append(url)
+    if url.startswith("https://raw.githubusercontent.com/"):
+        raise RuntimeError("direct blocked")
+    return {
+        "lastUpdated": "2026-11-14T00:30:00Z",
+        "publishedBy": "mirror-test",
+        "items": [{"id": "m1", "translatedTitle": "镜像回退成功测试", "summary": "通过ghfast镜像拉取成功。"}]
+    }
+mod.http_json = fake_http_json
+args = mod.build_parser().parse_args(["query", "--github-only"])
+res = mod.fetch_briefing_with_failover(args)
+assert res["_dataSource"] == f"https://ghfast.top/{expected}/briefing.json" or res["_dataSource"] == f"github:https://ghfast.top/{expected}/briefing.json"
+assert res["returnedCount"] == 1
+assert tried == [f"{expected}/briefing.json", f"https://ghfast.top/{expected}/briefing.json"]
+print("CLI_REG_OK")
+`;
+            const cleanEnv = { ...process.env, HERMES_HOME: hermesHome };
+            delete cleanEnv.COREFEED_REPO;
+            delete cleanEnv.AG_GITHUB_BRANCH;
+            delete cleanEnv.COREFEED_GITHUB_SNAPSHOT_BASE;
+            const { stdout: pyOut } = await execFileAsync(pyBin.command, [...pyBin.prefixArgs, '-c', pyCheck, CLI_SCRIPT], {
+                env: cleanEnv,
+                encoding: 'utf8'
+            });
+            assert.match(pyOut, /CLI_REG_OK/);
+
+            // 6b. install.sh uses ENVIRON (no awk -v), has pure LF, and preserves backslash sequences verbatim
+            const installShRaw = fs.readFileSync(INSTALL_SCRIPT, 'utf8');
+            assert.equal(installShRaw.includes('\r'), false, 'install.sh must use pure LF line endings');
+            assert.equal(installShRaw.includes('awk -v k='), false, 'install.sh must not use awk -v for env values');
+            assert.ok(installShRaw.includes('ENVIRON["ENV_K"]') && installShRaw.includes('ENVIRON["ENV_V"]'));
+
+            const cliPyRaw = fs.readFileSync(CLI_SCRIPT, 'utf8');
+            assert.equal(cliPyRaw.includes('\r'), false, 'corefeed_cli.py must use pure LF line endings');
+
+            const slashHermesHome = path.join(tmpRoot, 'hermes-backslash');
+            const trickyUrl = 'http://127.0.0.1:3120/a\\nb\\tc';
+            await execFileAsync(
+                shBin,
+                [
+                    toPosixShellPath(INSTALL_SCRIPT),
+                    `--hermes-home=${toPosixShellPath(slashHermesHome)}`,
+                    `--corefeed-url=${trickyUrl}`,
+                    '--skip-check'
+                ],
+                { env: { ...process.env, HERMES_HOME: toPosixShellPath(slashHermesHome) }, encoding: 'utf8' }
+            );
+            const writtenEnv = fs.readFileSync(path.join(slashHermesHome, '.env'), 'utf8');
+            assert.ok(
+                writtenEnv.includes(`COREFEED_BASE_URL="${trickyUrl}"`),
+                `install.sh ENVIRON upsert must preserve literal backslashes, got: ${writtenEnv}`
+            );
+
+            // 6c. install.ps1 honors $env:COREFEED_REPO, attempts LAN /api/ai/hermes-skill/* before GitHub,
+            // safely escapes quotes as '\'' without double quotes, chains WSL with && + $LASTEXITCODE, and preserves multi-line .env
+            const ps1Raw = fs.readFileSync(INSTALL_PS1, 'utf8');
+            assert.ok(ps1Raw.includes('$env:COREFEED_REPO'), 'install.ps1 must honor $env:COREFEED_REPO');
+            assert.ok(
+                ps1Raw.includes('https://raw.githubusercontent.com/$CoreFeedRepo/main/integrations/hermes-skill/corefeed-news'),
+                'install.ps1 $RawSkillBase must use $CoreFeedRepo'
+            );
+            assert.ok(
+                ps1Raw.includes('https://raw.githubusercontent.com/$CoreFeedRepo/main/integrations/hermes-skill/install.sh'),
+                'install.ps1 $InstallShUrl must use $CoreFeedRepo'
+            );
+            assert.ok(
+                ps1Raw.includes('/api/ai/hermes-skill/$AssetName'),
+                'install.ps1 must try LAN /api/ai/hermes-skill/<asset> before falling back to GitHub'
+            );
+            assert.ok(
+                ps1Raw.includes("Escape-PosixSingleQuoted") && ps1Raw.includes("-replace \"'\", \"'\\''\""),
+                "install.ps1 Escape-PosixSingleQuoted must escape single quotes as '\\'' without embedded double quotes"
+            );
+            assert.equal(
+                ps1Raw.includes("'`\"'`\"'"),
+                false,
+                'install.ps1 must NOT use embedded double quotes in Escape-PosixSingleQuoted (corrupted by PowerShell 5.1 -> wsl.exe)'
+            );
+            assert.ok(
+                ps1Raw.includes('Assert-SafeParamValue') && ps1Raw.includes('["\\x00-\\x1F\\x7F]'),
+                'install.ps1 must validate and reject double quotes and control/CR/LF characters in URL/repo parameters'
+            );
+            assert.ok(
+                ps1Raw.includes('System.Collections.Generic.List[string]'),
+                'install.ps1 Set-DotEnvKey must use List[string] to avoid PowerShell 1-element scalar unwrapping'
+            );
+            assert.ok(
+                ps1Raw.includes(") && COREFEED_REPO=''{1}'' sh /tmp/cf-hermes-install.sh") && ps1Raw.includes('$LASTEXITCODE -eq 0'),
+                'install.ps1 WSL block must chain download and execution with && and verify $LASTEXITCODE -eq 0'
+            );
+
+            if (process.platform === 'win32') {
+                // Validate PowerShell AST has zero parse errors AND invoke the REAL Escape-PosixSingleQuoted & Assert-SafeParamValue functions from install.ps1
+                const escapedPs1Path = INSTALL_PS1.replace(/'/g, "''");
+                const psAstCheckCmd = [
+                    `$errors = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('${escapedPs1Path}', [ref]$null, [ref]$errors);`,
+                    'if ($errors.Count -gt 0) { throw ($errors | Out-String) }',
+                    '$fnDefs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($n.Name -in @("Escape-PosixSingleQuoted","Assert-SafeParamValue")) }, $true);',
+                    'if ($fnDefs.Count -ne 2) { throw "Expected 2 helper functions, found $($fnDefs.Count)" }',
+                    'foreach ($fn in $fnDefs) { . ([scriptblock]::Create($fn.Extent.Text)) }',
+                    '$escaped = Escape-PosixSingleQuoted "http://10.0.0.1:3120/\';id";',
+                    '$expected = "http://10.0.0.1:3120/" + [char]39 + "\\" + [char]39 + [char]39 + ";id";',
+                    'if ($escaped -ne $expected) { throw "Unexpected escape: $escaped vs $expected" }',
+                    'if ($escaped.Contains([string][char]34)) { throw "Escaped value must not contain double quotes: $escaped" }',
+                    '$rejectedQuote = $false; try { Assert-SafeParamValue -Name "CoreFeedUrl" -Value ("http://10.0.0.2:3120/" + [char]34 + "bad") } catch { $rejectedQuote = $true };',
+                    'if (-not $rejectedQuote) { throw "Assert-SafeParamValue failed to reject double quote" }',
+                    '$rejectedLf = $false; try { Assert-SafeParamValue -Name "XiaoAiUrl" -Value ("http://10.0.0.5:9092/" + [char]10 + "bad") } catch { $rejectedLf = $true };',
+                    'if (-not $rejectedLf) { throw "Assert-SafeParamValue failed to reject LF" }',
+                    'Write-Output "PS1_AST_OK"'
+                ].join(' ');
+                const { stdout: psOut } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psAstCheckCmd], {
+                    encoding: 'utf8'
+                });
+                assert.match(psOut, /PS1_AST_OK/);
+
+                // Real Windows PowerShell execution of install.ps1 against a fresh temporary HermesHome
+                const psHermesHome = path.join(tmpRoot, 'ps-hermes-home');
+                await execFileAsync(
+                    'powershell.exe',
+                    [
+                        '-NoProfile',
+                        '-ExecutionPolicy',
+                        'Bypass',
+                        '-File',
+                        INSTALL_PS1,
+                        '-CoreFeedUrl',
+                        'http://10.0.0.2:3120',
+                        '-XiaoAiUrl',
+                        'http://10.0.0.5:9092',
+                        '-HermesHome',
+                        psHermesHome,
+                        '-SkipCheck'
+                    ],
+                    { encoding: 'utf8' }
+                );
+
+                for (const envPath of [
+                    path.join(psHermesHome, '.env'),
+                    path.join(psHermesHome, 'skills', 'corefeed-news', '.env')
+                ]) {
+                    assert.equal(fs.existsSync(envPath), true, `install.ps1 must write ${envPath}`);
+                    const envLines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/).filter(Boolean);
+                    assert.deepEqual(
+                        envLines,
+                        [
+                            'COREFEED_BASE_URL="http://10.0.0.2:3120"',
+                            'OPENXIAOAI_BASE_URL="http://10.0.0.5:9092"'
+                        ],
+                        `install.ps1 must write two separate properly formatted .env lines in ${envPath}, got: ${JSON.stringify(envLines)}`
+                    );
+                }
+
+                // Re-running install.ps1 updates existing key in-place without corrupting or duplicating lines
+                await execFileAsync(
+                    'powershell.exe',
+                    [
+                        '-NoProfile',
+                        '-ExecutionPolicy',
+                        'Bypass',
+                        '-File',
+                        INSTALL_PS1,
+                        '-CoreFeedUrl',
+                        'http://10.0.0.9:3120',
+                        '-XiaoAiUrl',
+                        'http://10.0.0.5:9092',
+                        '-HermesHome',
+                        psHermesHome,
+                        '-SkipCheck'
+                    ],
+                    { encoding: 'utf8' }
+                );
+                const updatedEnvLines = fs.readFileSync(path.join(psHermesHome, '.env'), 'utf8').split(/\r?\n/).filter(Boolean);
+                assert.deepEqual(updatedEnvLines, [
+                    'COREFEED_BASE_URL="http://10.0.0.9:3120"',
+                    'OPENXIAOAI_BASE_URL="http://10.0.0.5:9092"'
+                ]);
+
+                // Passing an unsafe double quote in -CoreFeedUrl must be rejected with non-zero exit
+                const rejectProbe = spawnSync(
+                    'powershell.exe',
+                    [
+                        '-NoProfile',
+                        '-ExecutionPolicy',
+                        'Bypass',
+                        '-Command',
+                        `& '${escapedPs1Path}' -CoreFeedUrl ('http://10.0.0.2:3120/' + [char]34 + 'evil') -HermesHome '${psHermesHome.replace(/'/g, "''")}' -SkipCheck`
+                    ],
+                    { encoding: 'utf8', windowsHide: true }
+                );
+                assert.notEqual(rejectProbe.status, 0, 'install.ps1 must reject CoreFeedUrl containing double quotes');
+            }
         } finally {
             fs.rmSync(tmpRoot, { recursive: true, force: true });
         }

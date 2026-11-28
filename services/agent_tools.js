@@ -302,7 +302,7 @@ async function parseRssUrlRobust(rssUrl, timeout = 10000, options = {}) {
         });
         const cleanXml = sanitizeXmlString(response.data);
         return await parser.parseString(cleanXml);
-    } catch (firstErr) {
+    } catch (_firstErr) {
         return await parser.parseURL(rssUrl);
     }
 }
@@ -595,7 +595,7 @@ async function fetchArticleLeadImage(url, timeout = 5500, options = {}) {
  * 通过 Bing News RSS 按新闻标题智能检索匹配的高清新闻配图
  * （专用于解决 Reuters GoogleNews 重定向链接、Bloomberg/AlJazeera 等无原生 RSS 图片的痛点）
  */
-async function searchNewsImageByTitle(title, sourceDomain = '', timeout = 4500) {
+async function searchNewsImageByTitle(title, _sourceDomain = '', timeout = 4500) {
     if (!title || typeof title !== 'string' || title.trim().length < 8) return null;
 
     const cleanQuery = title

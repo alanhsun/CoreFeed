@@ -7,7 +7,6 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
 process.env.NODE_ENV = 'test';
@@ -18,7 +17,6 @@ const stateManager = require('../services/state_manager');
 const { server, io, services } = require('../server');
 const {
     AudioBroadcastService,
-    normalizeAudioBroadcastBundle,
     computeBufferSha256,
     resolveSnapshotRawDirUrl
 } = require('../services/audio_broadcast_service');

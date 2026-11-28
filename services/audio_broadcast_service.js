@@ -15,6 +15,9 @@ const config = require('../config');
 const logger = require('../utils/logger');
 const { readJsonFile, writeJsonFile } = require('../utils/helpers');
 const { getHttpsAgent } = require('../utils/network_config');
+const { validateSnapshotTarget, createPinnedLookup } = require('../routes/image_proxy');
+
+const MAX_AUDIO_REDIRECT_HOPS = 3;
 
 const VALID_TRACK_KEYS = ['news', 'pulse'];
 const TRACK_SNAPSHOT_FILENAMES = {
@@ -242,19 +245,28 @@ function normalizeAudioBroadcastBundle(rawInput, options = {}) {
 }
 
 class AudioBroadcastService {
-    constructor(io = null, stateManager = null) {
+    constructor(io = null, stateManager = null, options = {}) {
         this.io = io;
         this.stateManager = stateManager;
+        this.dataDir = options.dataDir ? path.resolve(options.dataDir) : null;
+        this.audioDir = options.audioDir ? path.resolve(options.audioDir) : null;
+        this.dnsLookup = options.dnsLookup || null;
+        this.httpGet = options.httpGet || null;
         this._inflightDownloads = new Map();
         this._shaCache = new Map();
     }
 
     getMetadataPath() {
+        if (this.dataDir) {
+            return path.join(this.dataDir, 'audio_broadcast.json');
+        }
         return config.storage?.audioBroadcastFile ||
             path.join(config.storage?.dataDir || path.join(__dirname, '..', 'data'), 'audio_broadcast.json');
     }
 
     getAudioDir() {
+        if (this.audioDir) return this.audioDir;
+        if (this.dataDir) return path.join(this.dataDir, 'audio');
         return config.storage?.audioDir ||
             path.join(config.storage?.dataDir || path.join(__dirname, '..', 'data'), 'audio');
     }
@@ -430,29 +442,54 @@ class AudioBroadcastService {
             }
 
             const candidates = buildAudioMirrorCandidates(primaryRawUrl);
+            const httpGet = options.httpGet || this.httpGet || ((url, reqCfg) => axios.get(url, reqCfg));
+            const dnsLookup = options.dnsLookup || this.dnsLookup || undefined;
             let lastErr = null;
             for (const cand of candidates) {
                 const sep = cand.url.includes('?') ? '&' : '?';
-                const reqUrl = `${cand.url}${sep}_t=${Date.now()}`;
-                let isLocalHost = false;
-                try {
-                    const host = new URL(reqUrl).hostname.toLowerCase();
-                    isLocalHost = host === '127.0.0.1' || host === 'localhost' || host === '::1';
-                } catch (_) {}
+                let currentUrl = `${cand.url}${sep}_t=${Date.now()}`;
 
                 try {
-                    const resp = await axios.get(reqUrl, {
-                        responseType: 'arraybuffer',
-                        timeout: 30000,
-                        maxContentLength: 40 * 1024 * 1024,
-                        httpsAgent: getHttpsAgent({ keepAlive: true }),
-                        headers: {
-                            'Cache-Control': 'no-cache',
-                            'User-Agent': 'CoreFeed-Audio-Sync/2.0',
-                            ...cand.headers
-                        },
-                        ...(isLocalHost ? { proxy: false } : {})
-                    });
+                    let resp = null;
+                    for (let hop = 0; hop <= MAX_AUDIO_REDIRECT_HOPS; hop++) {
+                        const targetCheck = await validateSnapshotTarget(currentUrl, {
+                            allowLocal: options.allowLocal,
+                            dnsLookup
+                        });
+                        const pinnedLookup = createPinnedLookup(
+                            targetCheck.bareHost,
+                            targetCheck.resolvedAddresses || targetCheck.resolvedAddress
+                        );
+                        const bareReqHost = targetCheck.bareHost.replace(/^\[|\]$/g, '').toLowerCase();
+                        const isLocalHost = bareReqHost === '127.0.0.1' || bareReqHost === 'localhost' || bareReqHost === '::1';
+
+                        resp = await httpGet(currentUrl, {
+                            responseType: 'arraybuffer',
+                            timeout: 30000,
+                            maxRedirects: 0,
+                            maxContentLength: 40 * 1024 * 1024,
+                            httpsAgent: getHttpsAgent({ keepAlive: true }),
+                            lookup: pinnedLookup,
+                            validateStatus: (status) => status >= 200 && status < 400,
+                            headers: {
+                                'Cache-Control': 'no-cache',
+                                'User-Agent': 'CoreFeed-Audio-Sync/2.0',
+                                ...cand.headers
+                            },
+                            ...(isLocalHost ? { proxy: false } : {})
+                        });
+
+                        if (resp.status >= 300 && resp.status < 400) {
+                            const location = resp.headers?.location || resp.headers?.Location;
+                            if (!location || hop >= MAX_AUDIO_REDIRECT_HOPS) {
+                                throw new Error(`远端音频重定向次数超限或缺少 Location (${currentUrl})`);
+                            }
+                            currentUrl = new URL(String(location), currentUrl).toString();
+                            continue;
+                        }
+                        break;
+                    }
+
                     const buf = Buffer.from(resp.data);
                     if (!buf || buf.length < 128) {
                         throw new Error(`远端音频返回字节过小 (${buf ? buf.length : 0}B)`);

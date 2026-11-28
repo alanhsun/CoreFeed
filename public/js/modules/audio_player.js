@@ -336,8 +336,8 @@ export const audioPlayerMethods = {
                     const hostShort = ch.speaker === 'Lin_Yuan' ? '林远' : (ch.speaker === 'Uncle_Fu' ? '傅老师' : 'Serena');
                     return `
                         <button type="button"
+                                data-action="seek-chapter"
                                 data-chapter-idx="${idx}"
-                                onclick="app.seekBroadcastToChapter(${idx})"
                                 class="broadcast-chapter-chip"
                                 ${idx === 0 ? 'aria-current="step"' : ''}>
                             <span class="broadcast-chapter-num tabular-nums">${this.escapeHtml(num)}</span>
@@ -355,7 +355,7 @@ export const audioPlayerMethods = {
             transcriptBody.innerHTML = chapters.map((ch, idx) => `
                 <div class="broadcast-script-turn">
                     <div class="broadcast-script-head">
-                        <button type="button" onclick="app.seekBroadcastToChapter(${idx})" class="broadcast-script-seek tabular-nums">
+                        <button type="button" data-action="seek-chapter" data-chapter-idx="${idx}" class="broadcast-script-seek tabular-nums">
                             ${this.formatAudioClock(ch.startSec)}
                         </button>
                         <strong class="broadcast-script-speaker">${this.escapeHtml(ch.speakerLabel || ch.speaker || '')}</strong>

@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
+import urllib.parse
 import wave
 from zoneinfo import ZoneInfo
 
@@ -52,13 +53,31 @@ def _resolve_snapshot_raw_base() -> str:
         return explicit.rstrip("/")
     snap_url = os.environ.get("GITHUB_SNAPSHOT_URL", "").strip()
     if snap_url:
-        cleaned = snap_url.split("?", 1)[0].rstrip("/")
-        for suffix in ("/manifest.json", "/news.json", "/latest.json"):
+        proxy_match = re.match(r"^https://ghfast\.top/(https://.+)$", snap_url, flags=re.IGNORECASE)
+        if proxy_match:
+            snap_url = proxy_match.group(1)
+        api_match = re.match(
+            r"^https://api\.github\.com/repos/([^/?#]+)/([^/?#]+)/contents/([^?#]*)(?:\?([^#]*))?$",
+            snap_url,
+            flags=re.IGNORECASE,
+        )
+        if api_match:
+            owner, repo_name, rel_path, qs = api_match.groups()
+            params = urllib.parse.parse_qs(qs or "")
+            branch_val = (params.get("ref", [""])[0] or os.environ.get("AG_GITHUB_BRANCH", "ag-snapshot")).strip() or "ag-snapshot"
+            encoded_branch = urllib.parse.quote(branch_val, safe="")
+            dir_part = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+            if dir_part:
+                return f"https://raw.githubusercontent.com/{owner}/{repo_name}/{encoded_branch}/{dir_part}"
+            return f"https://raw.githubusercontent.com/{owner}/{repo_name}/{encoded_branch}"
+        cleaned = snap_url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        for suffix in ("/manifest.json", "/news.json", "/latest.json", "/audio.json", "/briefing.json"):
             if cleaned.endswith(suffix):
                 return cleaned[: -len(suffix)]
     repo = os.environ.get("COREFEED_REPO", "alanhsun/CoreFeed").strip().strip("/") or "alanhsun/CoreFeed"
     branch = os.environ.get("AG_GITHUB_BRANCH", "ag-snapshot").strip() or "ag-snapshot"
-    return f"https://raw.githubusercontent.com/{repo}/{branch}"
+    encoded_branch = urllib.parse.quote(branch, safe="")
+    return f"https://raw.githubusercontent.com/{repo}/{encoded_branch}"
 
 
 def _resolve_colab_repo_root() -> Path:
@@ -671,12 +690,15 @@ def stitch_chapters_to_mp3(
             "1",
             str(tmp_mp3),
         ]
-        subprocess.run(cmd, check=True, timeout=300)
-        raw_mp3 = tmp_mp3.read_bytes()
-        if len(raw_mp3) < 256:
+        try:
+            subprocess.run(cmd, check=True, timeout=300)
+            raw_mp3 = tmp_mp3.read_bytes()
+            if len(raw_mp3) < 256:
+                raise RuntimeError(f"Encoded MP3 is unexpectedly small ({len(raw_mp3)} bytes)")
+            os.replace(tmp_mp3, out_mp3_path)
+        except Exception:
             tmp_mp3.unlink(missing_ok=True)
-            raise RuntimeError(f"Encoded MP3 is unexpectedly small ({len(raw_mp3)} bytes)")
-        os.replace(tmp_mp3, out_mp3_path)
+            raise
 
     return final_chapters, total_duration_sec, target_sr
 
@@ -1119,9 +1141,13 @@ def main(argv: list[str] | None = None) -> int:
             "tracks": ordered_tracks,
         }
         broadcast_json_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_json = broadcast_json_path.with_suffix(".tmp.json")
-        tmp_json.write_text(json.dumps(final_bundle, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_json, broadcast_json_path)
+        tmp_json = broadcast_json_path.with_suffix(f".tmp.{os.getpid()}.json")
+        try:
+            tmp_json.write_text(json.dumps(final_bundle, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_json, broadcast_json_path)
+        except Exception:
+            tmp_json.unlink(missing_ok=True)
+            raise
 
     result_report: dict[str, Any] = {
         "ok": True if (using_external_server or billing_verified) else False,

@@ -1,0 +1,24 @@
+# Enforce consistent line endings across Windows, macOS, and Linux
+* text=auto
+
+# Shell scripts, Docker, CI, and Unix tooling (strict LF)
+*.sh text eol=lf
+docker-entrypoint.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+.gitattributes text eol=lf
+
+# Application source, templates, styles, config, and docs (LF)
+*.js text eol=lf
+*.mjs text eol=lf
+*.json text eol=lf
+*.ejs text eol=lf
+*.css text eol=lf
+*.md text eol=lf
+
+# Windows native scripts (CRLF)
+*.bat text eol=crlf
+*.ps1 text eol=crlf

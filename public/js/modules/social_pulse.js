@@ -85,6 +85,10 @@ export const socialPulseMethods = {
     },
 
     clearPulseSearch() {
+        if (this.pulseSearchDebounceTimer) {
+            clearTimeout(this.pulseSearchDebounceTimer);
+            this.pulseSearchDebounceTimer = null;
+        }
         const inputEl = document.getElementById('pulseSearchInput');
         if (inputEl) {
             inputEl.value = '';
@@ -215,7 +219,7 @@ export const socialPulseMethods = {
                     <span class="flex flex-wrap items-center gap-3">
                         <span>美国 ${usCount} 簇 / 欧洲 ${euCount} 簇 · 语种 ${this.escapeHtml(allLangs.map(l => l.toUpperCase()).join(' · '))}</span>
                         ${hasPulseAudio ? `
-                            <button type="button" onclick="app.playBroadcastTrack('pulse', 0)" class="btn-source-link">
+                            <button type="button" data-action="play-broadcast-track" data-track="pulse" data-chapter-idx="0" class="btn-source-link">
                                 <i class="fa-solid fa-headphones text-[11px]" aria-hidden="true"></i>
                                 <span>收听早班车播报</span>
                             </button>

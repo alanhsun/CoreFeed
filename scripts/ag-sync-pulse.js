@@ -20,7 +20,7 @@ const http = require('http');
 const config = require('../config');
 const logger = require('../utils/logger');
 const { readJsonFile, writeJsonFile } = require('../utils/helpers');
-const { getHttpsAgent } = require('../utils/network_config');
+const { getHttpsAgent, isLocalOrLanUrl } = require('../utils/network_config');
 const stateManager = require('../services/state_manager');
 const { SocialPulseService, getDefaultExternalPulseDir } = require('../services/social_pulse_service');
 const { AudioBroadcastService, normalizeAudioBroadcastBundle } = require('../services/audio_broadcast_service');
@@ -359,7 +359,7 @@ async function runSyncPulse(customOptions = {}) {
             const mergedAudio = mergeAudioForPulseSync(baseSnap.audioBroadcast, localAudioBundle, baseSnap.editionId);
             const combinedPayload = {
                 ...baseSnap,
-                version: '2.0',
+                version: '3.0',
                 // 保持要闻原始 publishedAt 不变，避免早间 07:15 推送社媒热议误触发 07:40 要闻采编 30 分钟冷却跳过
                 publishedAt: baseSnap.publishedAt || baseSnap.lastUpdated || new Date().toISOString(),
                 lastUpdated: baseSnap.lastUpdated || baseSnap.publishedAt || new Date().toISOString(),
@@ -434,18 +434,7 @@ async function runSyncPulse(customOptions = {}) {
             headers['X-Publish-Secret'] = opts.secret;
             headers['x-api-key'] = opts.secret;
         }
-        let isLocalOrLanTarget = false;
-        try {
-            const parsedHost = new URL(publishUrl).hostname.toLowerCase();
-            isLocalOrLanTarget =
-                parsedHost === 'localhost' ||
-                parsedHost === '127.0.0.1' ||
-                parsedHost === '::1' ||
-                parsedHost === '[::1]' ||
-                parsedHost.startsWith('192.168.') ||
-                parsedHost.startsWith('10.') ||
-                /^172\.(1[6-9]|2\d|3[0-1])\./.test(parsedHost);
-        } catch (_) {}
+        const isLocalOrLanTarget = isLocalOrLanUrl(publishUrl);
 
         try {
             const res = await axios.post(

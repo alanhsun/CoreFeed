@@ -21,6 +21,43 @@ const {
     reassembleCombinedSnapshot
 } = require('./snapshot_schema');
 
+const GIT_GC_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const lastGitGcAtByRepo = new Map();
+
+/**
+ * 可选、非致命的周期性 git gc --auto（避免孤儿分支频繁 hash-object 累积松散对象；
+ * 测试环境下默认跳过，任何异常绝不阻断发布流程）
+ */
+function maybeRunGitGcAuto(repoDir, options = {}) {
+    if (process.env.NODE_ENV === 'test' && !options.forceGitGc) {
+        return { ran: false, reason: 'test-env' };
+    }
+    if (options.runGitGc === false || String(process.env.AG_GIT_GC_AUTO || '').trim().toLowerCase() === 'false') {
+        return { ran: false, reason: 'disabled' };
+    }
+    const resolvedDir = path.resolve(repoDir || path.resolve(__dirname, '..'));
+    const now = Date.now();
+    const cooldownMs = Number.isFinite(Number(options.gcCooldownMs))
+        ? Math.max(0, Number(options.gcCooldownMs))
+        : GIT_GC_COOLDOWN_MS;
+    const lastRan = lastGitGcAtByRepo.get(resolvedDir) || 0;
+    if (!options.forceGitGc && now - lastRan < cooldownMs) {
+        return { ran: false, reason: 'cooldown' };
+    }
+
+    lastGitGcAtByRepo.set(resolvedDir, now);
+    try {
+        execFileSync('git', ['gc', '--auto', '--quiet'], {
+            cwd: resolvedDir,
+            stdio: 'ignore',
+            timeout: 15000
+        });
+        return { ran: true, reason: 'ok' };
+    } catch (err) {
+        return { ran: false, reason: 'error', error: err.message };
+    }
+}
+
 /**
  * 查询远端快照分支当前 HEAD Commit SHA（分支不存在时返回空字符串 ''）
  */
@@ -361,6 +398,8 @@ function publishSnapshotToGitHub(snapshotPayload, options = {}) {
         runGit(['update-ref', `refs/heads/${branch}`, commitSha]);
     }
 
+    maybeRunGitGcAuto(repoDir, options);
+
     const manifestUrl = baseRawUrl ? deriveSiblingFileUrl(baseRawUrl, 'manifest.json') : null;
     const newsUrl = baseRawUrl ? deriveSiblingFileUrl(baseRawUrl, 'news.json') : null;
     const briefingJsonUrl = baseRawUrl ? deriveSiblingFileUrl(baseRawUrl, 'briefing.json') : null;
@@ -530,5 +569,6 @@ module.exports = {
     readSnapshotFromGitRef,
     fetchRemoteSnapshotViaGit,
     publishSnapshotToGitHub,
-    checkRemoteSnapshotCooldown
+    checkRemoteSnapshotCooldown,
+    maybeRunGitGcAuto
 };

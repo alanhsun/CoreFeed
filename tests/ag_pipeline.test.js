@@ -1155,6 +1155,7 @@ describe('CoreFeed v2.0 — Antigravity Built-in LLM Editorial Pipeline & Snapsh
             if (prevNoProxy === undefined) delete process.env.NO_PROXY;
             else process.env.NO_PROXY = prevNoProxy;
             delete process.env.GITHUB_SNAPSHOT_URL;
+            delete process.env.PUBLISH_SECRET;
             await new Promise((resolve) => mockGhServer.close(() => resolve()));
         }
     });
@@ -1538,7 +1539,8 @@ describe('CoreFeed v2.0 — Antigravity Built-in LLM Editorial Pipeline & Snapsh
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'X-Requested-With': 'CoreFeed-WebUI'
+                    'X-Requested-With': 'CoreFeed-WebUI',
+                    'Origin': baseUrl
                 },
                 body: JSON.stringify({
                     force: true,
@@ -1560,6 +1562,7 @@ describe('CoreFeed v2.0 — Antigravity Built-in LLM Editorial Pipeline & Snapsh
             assert.equal(statusAfterUiPull.githubSync.lastPublishedBy, 'ui-sync-publisher');
         } finally {
             services.scheduleManager.stop();
+            delete process.env.PUBLISH_SECRET;
             if (prevNoProxy === undefined) delete process.env.NO_PROXY;
             else process.env.NO_PROXY = prevNoProxy;
             await new Promise((resolve) => mockUiGhServer.close(() => resolve()));
@@ -2094,7 +2097,8 @@ describe('CoreFeed v2.0 — Antigravity Built-in LLM Editorial Pipeline & Snapsh
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'X-Requested-With': 'CoreFeed-WebUI'
+                    'X-Requested-With': 'CoreFeed-WebUI',
+                    'Origin': baseUrl
                 },
                 body: JSON.stringify({ force: true, trigger: 'ui' })
             });

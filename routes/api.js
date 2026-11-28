@@ -23,8 +23,9 @@ const {
     sameOriginOnly,
     requirePublishSecret
 } = require('../middleware/auth');
-const { createImageProxyHandler } = require('./image_proxy');
-const { SocialPulseService, normalizeSocialPulseBundle } = require('../services/social_pulse_service');
+const { createImageProxyHandler, validateSnapshotUrl } = require('./image_proxy');
+const { version: APP_VERSION } = require('../package.json');
+const { normalizeSocialPulseBundle } = require('../services/social_pulse_service');
 const {
     VALID_TRACK_KEYS,
     AudioBroadcastService
@@ -35,45 +36,8 @@ const {
  */
 function initializeApiRoutes(services, io, stateManager) {
     const router = express.Router();
-    const { newsService, scheduleManager, newsAgentService, githubSyncManager, socialPulseService, audioBroadcastService } = services;
-    const pulseService = socialPulseService || new SocialPulseService(io, stateManager);
+    const { newsService, scheduleManager, newsAgentService, githubSyncManager, audioBroadcastService } = services;
     const audioService = audioBroadcastService || new AudioBroadcastService(io, stateManager);
-
-    // 启动时加载持久化的今日综述与欧美社媒热议数据
-    (async () => {
-        try {
-            if (!stateManager.get('summaryArticle')) {
-                const summaryData = await readJsonFile(config.storage.summaryFile);
-                if (summaryData && summaryData.article && !stateManager.get('summaryArticle')) {
-                    stateManager.set('summaryArticle', summaryData.article, false);
-                }
-            }
-        } catch (err) {
-            logger.debug('API', '加载初始综述缓存跳过', err.message);
-        }
-        try {
-            if (!stateManager.get('socialPulse')) {
-                const loadedPulse = await pulseService.loadLocalBundle();
-                if (loadedPulse) {
-                    stateManager.set('socialPulse', loadedPulse, false);
-                    stateManager.set('lastSocialPulseUpdatedAt', loadedPulse.updatedAt || null, false);
-                }
-            }
-        } catch (err) {
-            logger.debug('API', '加载初始社媒热议缓存跳过', err.message);
-        }
-        try {
-            if (!stateManager.get('audioBroadcast')) {
-                const loadedAudio = await audioService.loadLocalBundle();
-                if (loadedAudio) {
-                    stateManager.set('audioBroadcast', loadedAudio, false);
-                    stateManager.set('lastAudioBroadcastUpdatedAt', loadedAudio.updatedAt || null, false);
-                }
-            }
-        } catch (err) {
-            logger.debug('API', '加载初始语音播报缓存跳过', err.message);
-        }
-    })();
 
     // ==================== 0. 外媒新闻题图防盗链与跨境加速代理 ====================
     router.get('/image-proxy', createImageProxyHandler());
@@ -91,15 +55,23 @@ function initializeApiRoutes(services, io, stateManager) {
     });
 
     /**
-     * 从 GitHub 快照分支 (默认 ag-snapshot/latest.json) 拉取最新精编新闻并应用至软路由
+     * 从 GitHub 快照分支 (默认 ag-snapshot/manifest.json) 拉取最新精编新闻并应用至软路由
      */
     router.post('/agent/pull-github', asyncHandler(async (req, res) => {
         try {
             const secretAuth = verifyPublishSecret(req);
             const sameOrigin = checkSameOrigin(req);
-            const hasExplicitSnapshotUrl = Boolean(req.body?.snapshotUrl);
+            const rawCustomSnapshotUrl = typeof req.body?.snapshotUrl === 'string'
+                ? req.body.snapshotUrl.trim()
+                : '';
+            const hasExplicitSnapshotUrl = Boolean(rawCustomSnapshotUrl || req.body?.snapshotUrl);
             const isWebUiHeader = req.get('x-requested-with') === 'CoreFeed-WebUI';
-            const isWebUiDefaultPull = !hasExplicitSnapshotUrl && isWebUiHeader && sameOrigin.ok;
+            const isBrowserSameOriginUiPull =
+                !hasExplicitSnapshotUrl &&
+                isWebUiHeader &&
+                sameOrigin.ok &&
+                Boolean(sameOrigin.hasBrowserOriginSignal);
+            const isUiTriggeredPull = !hasExplicitSnapshotUrl && isWebUiHeader && sameOrigin.ok;
 
             if (!sameOrigin.ok && !(secretAuth.configured && secretAuth.authorized)) {
                 return res.status(403).json({
@@ -108,12 +80,16 @@ function initializeApiRoutes(services, io, stateManager) {
                 });
             }
 
-            const auth = isWebUiDefaultPull ? { authorized: true } : secretAuth;
+            const auth = isBrowserSameOriginUiPull ? { authorized: true } : secretAuth;
             if (!auth.authorized) {
                 return res.status(401).json({
                     success: false,
                     message: '未授权的同步请求 (Invalid PUBLISH_SECRET)'
                 });
+            }
+
+            if (hasExplicitSnapshotUrl) {
+                validateSnapshotUrl(rawCustomSnapshotUrl || String(req.body.snapshotUrl));
             }
 
             if (!githubSyncManager) {
@@ -126,11 +102,11 @@ function initializeApiRoutes(services, io, stateManager) {
             const forcePull = req.body?.force !== undefined ? Boolean(req.body.force) : true;
             const awaitAudioSync = req.body?.awaitAudioSync !== undefined
                 ? Boolean(req.body.awaitAudioSync)
-                : !isWebUiDefaultPull;
+                : !isUiTriggeredPull;
             const result = await githubSyncManager.pullAndApply({
-                snapshotUrl: req.body?.snapshotUrl || null,
+                snapshotUrl: rawCustomSnapshotUrl || null,
                 force: forcePull,
-                trigger: req.body?.trigger || (isWebUiDefaultPull ? 'ui' : 'api'),
+                trigger: req.body?.trigger || (isUiTriggeredPull ? 'ui' : 'api'),
                 awaitAudioSync
             });
 
@@ -446,12 +422,15 @@ function initializeApiRoutes(services, io, stateManager) {
                 });
             }
 
+            const hasVersionParam = typeof req.query?.v === 'string' && req.query.v.trim().length > 0;
             return res.sendFile(path.resolve(localAudioPath), {
                 acceptRanges: true,
-                cacheControl: true,
-                maxAge: '24h',
+                cacheControl: false,
                 headers: {
-                    'Content-Type': 'audio/mpeg'
+                    'Content-Type': 'audio/mpeg',
+                    'Cache-Control': hasVersionParam
+                        ? 'public, max-age=86400, immutable'
+                        : 'no-cache'
                 }
             }, (sendErr) => {
                 if (sendErr && !res.headersSent) {
@@ -480,7 +459,7 @@ function initializeApiRoutes(services, io, stateManager) {
         res.json({
             success: true,
             status: 'running',
-            version: '2.0.0',
+            version: APP_VERSION,
             newsCount: newsData.length,
             lastUpdated: stateManager.get('lastUpdated'),
             lastPublishedBy:
@@ -567,6 +546,15 @@ function initializeApiRoutes(services, io, stateManager) {
     router.post('/config', sameOriginOnly, (req, res) => {
         try {
             const updates = req.body || {};
+            if (typeof config.hasPrivilegedSettingUpdates === 'function' && config.hasPrivilegedSettingUpdates(updates)) {
+                const secretAuth = verifyPublishSecret(req);
+                if (!secretAuth.authorized) {
+                    return res.status(401).json({
+                        success: false,
+                        message: '修改同步源配置需要有效的 PUBLISH_SECRET (Invalid PUBLISH_SECRET)'
+                    });
+                }
+            }
             config.saveDynamicSettings(updates);
             if (
                 scheduleManager &&
@@ -669,7 +657,7 @@ function initializeApiRoutes(services, io, stateManager) {
             const responseData = {
                 meta: {
                     timestamp: new Date().toISOString(),
-                    version: '2.0.0',
+                    version: APP_VERSION,
                     engine: 'CoreFeed Global News Collector',
                     serverTime: new Date().toISOString()
                 },

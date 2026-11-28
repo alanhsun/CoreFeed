@@ -20,7 +20,7 @@ const axios = require('axios');
 const config = require('../config');
 const logger = require('../utils/logger');
 const { readJsonFile, writeJsonFile } = require('../utils/helpers');
-const { getHttpsAgent } = require('../utils/network_config');
+const { getHttpsAgent, isLocalOrLanUrl } = require('../utils/network_config');
 const stateManager = require('../services/state_manager');
 const {
     publishSnapshotToGitHub,
@@ -33,7 +33,6 @@ const {
 const { SocialPulseService, normalizeSocialPulseBundle } = require('../services/social_pulse_service');
 const { AudioBroadcastService, normalizeAudioBroadcastBundle } = require('../services/audio_broadcast_service');
 const {
-    hasChineseText,
     normalizeRegion,
     normalizeCategory,
     splitTextIntoParagraphs,
@@ -449,7 +448,7 @@ async function runPublish(customOptions = {}) {
         const zhTitle = String(comp.translatedTitle || comp.title || '').trim();
         const zhSummary = String(comp.summary || comp.translatedDescription || '').trim();
         const keyPoints = Array.isArray(comp.keyPoints)
-            ? comp.keyPoints.map(k => String(k).trim()).filter(Boolean).slice(0, 4)
+            ? comp.keyPoints.map(k => String(k).trim()).filter(Boolean)
             : [];
         const translatedParagraphs = Array.isArray(comp.translatedParagraphs) && comp.translatedParagraphs.length > 0
             ? comp.translatedParagraphs.map(p => String(p).trim()).filter(Boolean)
@@ -924,18 +923,7 @@ async function runPublish(customOptions = {}) {
             headers['x-api-key'] = opts.secret;
         }
 
-        let isLocalOrLanTarget = false;
-        try {
-            const parsedHost = new URL(publishUrl).hostname.toLowerCase();
-            isLocalOrLanTarget =
-                parsedHost === 'localhost' ||
-                parsedHost === '127.0.0.1' ||
-                parsedHost === '::1' ||
-                parsedHost === '[::1]' ||
-                parsedHost.startsWith('192.168.') ||
-                parsedHost.startsWith('10.') ||
-                /^172\.(1[6-9]|2\d|3[0-1])\./.test(parsedHost);
-        } catch (_) {}
+        const isLocalOrLanTarget = isLocalOrLanUrl(publishUrl);
 
         try {
             const response = await axios.post(

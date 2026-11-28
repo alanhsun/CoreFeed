@@ -305,8 +305,8 @@ export const readerModalMethods = {
                     <strong>当前本地条目来自旧版快照缓存</strong>
                     <span>全文中文译文已在采编阶段预生成并发布至 GitHub 快照，同步后即可离线秒开阅读。</span>
                 </div>
-                <button type="button" onclick="app.syncSnapshotForModal()" class="btn-primary py-2 px-4 text-xs flex-shrink-0">
-                    <i class="fa-solid fa-rotate text-xs"></i>
+                <button type="button" data-action="sync-modal-snapshot" class="btn-primary py-2 px-4 text-xs flex-shrink-0">
+                    <i class="fa-solid fa-rotate text-xs" aria-hidden="true"></i>
                     <span>同步最新快照</span>
                 </button>
             </div>

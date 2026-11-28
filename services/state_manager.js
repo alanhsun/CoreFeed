@@ -35,11 +35,17 @@ class StateManager extends EventEmitter {
                 message: ''
             }
         };
+        this._dirty = false;
+        this._revision = 0;
 
         // 设置最大监听器数量
         this.setMaxListeners(50);
 
         logger.info('STATE', '状态管理器初始化完成');
+    }
+
+    isDirty() {
+        return Boolean(this._dirty);
     }
 
     /**
@@ -63,6 +69,8 @@ class StateManager extends EventEmitter {
     set(key, value, emit = true) {
         const oldValue = this.state[key];
         this.state[key] = value;
+        this._revision += 1;
+        this._dirty = true;
         
         if (emit) {
             this.emit('state-changed', { key, value, oldValue });
@@ -87,6 +95,10 @@ class StateManager extends EventEmitter {
             const oldValue = this.state[key];
             this.state[key] = value;
             changes.push({ key, value, oldValue });
+        }
+        if (changes.length > 0) {
+            this._revision += 1;
+            this._dirty = true;
         }
         
         if (emit) {
@@ -233,6 +245,8 @@ class StateManager extends EventEmitter {
                     message: ''
                 }
             };
+            this._revision += 1;
+            this._dirty = true;
             this.emit('state-reset');
         }
         
@@ -242,17 +256,22 @@ class StateManager extends EventEmitter {
     /**
      * 持久化状态到文件
      * @param {string} filePath - 文件路径
+     * @param {Object} options - 可选保存参数 ({ onlyIfDirty: boolean })
      */
-    async saveToFile(filePath = null) {
+    async saveToFile(filePath = null, options = {}) {
         try {
+            if (options && options.onlyIfDirty && !this._dirty) {
+                return false;
+            }
             const hasValidData =
                 (this.state.newsData && this.state.newsData.length > 0) ||
                 Boolean(this.state.socialPulse && Array.isArray(this.state.socialPulse.issues) && this.state.socialPulse.issues.length > 0) ||
                 Boolean(this.state.audioBroadcast && this.state.audioBroadcast.tracks && Object.keys(this.state.audioBroadcast.tracks).length > 0);
             if (!hasValidData) {
-                return;
+                return false;
             }
             
+            const saveRevision = this._revision;
             const saveData = {
                 ...this.state,
                 isUpdating: false,
@@ -262,14 +281,19 @@ class StateManager extends EventEmitter {
             
             const targetPath = filePath || config.storage.stateFile || 'data/state.json';
             await writeJsonFile(targetPath, saveData);
+            if (this._revision === saveRevision) {
+                this._dirty = false;
+            }
             
             logger.debug('STATE', '状态保存成功', { 
                 path: targetPath,
                 newsCount: this.state.newsData?.length || 0,
                 lastUpdated: this.state.lastUpdated
             });
+            return true;
         } catch (error) {
             logger.error('STATE', '状态保存失败', error.message);
+            return false;
         }
     }
 
@@ -291,12 +315,14 @@ class StateManager extends EventEmitter {
                 const filteredState = {};
                 
                 validKeys.forEach(key => {
-                    if (stateData.hasOwnProperty(key)) {
+                    if (Object.prototype.hasOwnProperty.call(stateData, key)) {
                         filteredState[key] = stateData[key];
                     }
                 });
                 
                 this.state = { ...this.state, ...filteredState };
+                this._revision += 1;
+                this._dirty = false;
                 this.emit('state-loaded', { path: targetPath, savedAt });
                 
                 logger.info('STATE', '状态加载成功', { 

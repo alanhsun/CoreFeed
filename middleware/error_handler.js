@@ -34,6 +34,10 @@ class RateLimitError extends AppError {
  * 错误处理中间件
  */
 function errorHandler(err, req, res, next) {
+    if (res.headersSent) {
+        return next(err);
+    }
+
     const error = {
         message: err.message || '内部服务器错误',
         statusCode: err.statusCode || 500,
@@ -97,10 +101,12 @@ function createRateLimiter(options = {}) {
     const {
         windowMs = 15 * 60 * 1000,
         maxRequests = 100,
+        maxKeys = 10000,
         message = '请求过于频繁，请稍后再试'
     } = options;
 
     const requests = new Map();
+    const effectiveMaxKeys = Math.max(1, Number(maxKeys) || 10000);
 
     const cleanupTimer = setInterval(() => {
         const now = Date.now();
@@ -115,12 +121,21 @@ function createRateLimiter(options = {}) {
     }
 
     return (req, res, next) => {
-        const key = req.ip || req.connection?.remoteAddress;
+        const key = req.ip || req.connection?.remoteAddress || 'unknown';
         const now = Date.now();
 
         let requestData = requests.get(key);
 
         if (!requestData || now - requestData.resetTime > windowMs) {
+            if (requests.has(key)) {
+                requests.delete(key);
+            } else {
+                while (requests.size >= effectiveMaxKeys) {
+                    const oldestKey = requests.keys().next().value;
+                    if (oldestKey === undefined) break;
+                    requests.delete(oldestKey);
+                }
+            }
             requestData = {
                 count: 0,
                 resetTime: now
@@ -130,10 +145,11 @@ function createRateLimiter(options = {}) {
 
         requestData.count++;
 
+        const resetEpochSec = Math.ceil((requestData.resetTime + windowMs) / 1000);
         res.set({
-            'X-RateLimit-Limit': maxRequests,
-            'X-RateLimit-Remaining': Math.max(0, maxRequests - requestData.count),
-            'X-RateLimit-Reset': new Date(requestData.resetTime + windowMs)
+            'X-RateLimit-Limit': String(maxRequests),
+            'X-RateLimit-Remaining': String(Math.max(0, maxRequests - requestData.count)),
+            'X-RateLimit-Reset': String(resetEpochSec)
         });
 
         if (requestData.count > maxRequests) {

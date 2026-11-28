@@ -25,6 +25,15 @@ function appendVaryAcceptEncoding(res) {
     }
 }
 
+function weakenEtag(res) {
+    const existing = res.getHeader('ETag');
+    if (!existing) return;
+    const raw = String(existing).trim();
+    if (raw && !raw.startsWith('W/') && !raw.startsWith('w/')) {
+        res.setHeader('ETag', `W/${raw}`);
+    }
+}
+
 function shouldSkipRequest(req) {
     if (!req) return true;
     if (req.method === 'HEAD') return true;
@@ -67,6 +76,7 @@ function compressionMiddleware(req, res, next) {
     let gzipStream = null;
     let decided = false;
     let passthrough = false;
+    let asyncGzipPending = false;
     let upstreamNeedDrain = false;
     let waitingSocketDrain = false;
 
@@ -77,6 +87,7 @@ function compressionMiddleware(req, res, next) {
     };
 
     const startStreamGzip = () => {
+        weakenEtag(res);
         res.removeHeader('Content-Length');
         res.setHeader('Content-Encoding', 'gzip');
         appendVaryAcceptEncoding(res);
@@ -115,6 +126,9 @@ function compressionMiddleware(req, res, next) {
     };
 
     res.write = function wrappedWrite(chunk, encoding, cb) {
+        if (asyncGzipPending) {
+            return false;
+        }
         if (!decided) {
             decided = true;
             const rawLen = Number(res.getHeader('Content-Length'));
@@ -145,19 +159,45 @@ function compressionMiddleware(req, res, next) {
             encoding = undefined;
         }
 
+        if (asyncGzipPending) {
+            if (typeof cb === 'function') {
+                origOn('finish', cb);
+            }
+            return res;
+        }
+
         if (!decided) {
             decided = true;
             const buf = toBuffer(chunk, encoding);
             if (buf && buf.length >= MIN_COMPRESS_BYTES && isCompressibleResponse(res)) {
-                try {
-                    const compressed = zlib.gzipSync(buf, { level: 6 });
-                    res.setHeader('Content-Encoding', 'gzip');
-                    res.setHeader('Content-Length', compressed.length);
-                    appendVaryAcceptEncoding(res);
-                    return origEnd(compressed, cb);
-                } catch (_) {
-                    // Fallback to uncompressed send on unexpected zlib error
-                }
+                asyncGzipPending = true;
+                zlib.gzip(buf, { level: 6 }, (err, compressed) => {
+                    asyncGzipPending = false;
+                    if (res.writableEnded || res.destroyed) {
+                        if (typeof cb === 'function') cb();
+                        return;
+                    }
+                    if (err || !compressed) {
+                        passthrough = true;
+                        origEnd(buf, cb);
+                        return;
+                    }
+                    if (res.headersSent) {
+                        const existingEncoding = String(res.getHeader('Content-Encoding') || '').toLowerCase();
+                        if (!/\bgzip\b/.test(existingEncoding)) {
+                            passthrough = true;
+                            origEnd(buf, cb);
+                            return;
+                        }
+                    } else {
+                        weakenEtag(res);
+                        res.setHeader('Content-Encoding', 'gzip');
+                        res.setHeader('Content-Length', compressed.length);
+                        appendVaryAcceptEncoding(res);
+                    }
+                    origEnd(compressed, cb);
+                });
+                return res;
             }
             passthrough = true;
             return chunk !== undefined ? origEnd(chunk, encoding, cb) : origEnd(cb);
@@ -170,7 +210,12 @@ function compressionMiddleware(req, res, next) {
         if (typeof cb === 'function') {
             origOn('finish', cb);
         }
-        return chunk !== undefined ? gzipStream.end(chunk, encoding) : gzipStream.end();
+        if (chunk !== undefined) {
+            gzipStream.end(chunk, encoding);
+        } else {
+            gzipStream.end();
+        }
+        return res;
     };
 
     return next();

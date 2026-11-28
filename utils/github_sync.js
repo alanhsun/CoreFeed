@@ -38,14 +38,22 @@ const {
     DEFAULT_SNAPSHOT_URL,
     computeSha256,
     deriveSiblingFileUrl,
-    stripArticleForSnapshot
+    stripArticleForSnapshot,
+    reassembleCombinedSnapshot
 } = require('./snapshot_schema');
+const {
+    validateSnapshotUrl,
+    validateSnapshotTarget,
+    createPinnedLookup
+} = require('../routes/image_proxy');
 const {
     resolveRemoteBranchSha,
     fetchRemoteSnapshotViaGit,
     publishSnapshotToGitHub,
     checkRemoteSnapshotCooldown
 } = require('./snapshot_publisher');
+
+const MAX_ETAG_CACHE_ENTRIES = 64;
 
 const KNOWN_TEST_FIXTURE_IDS = new Set([
     'standalone-1',
@@ -149,27 +157,31 @@ async function applyNewsAndSummaryDomain(
 
     const normalizedStats = Array.isArray(newsDomain.sourceStats) ? newsDomain.sourceStats : [];
 
-    // 1. 同步更新 NewsService、StateManager、写入 data/news.json 并触发单次 news-updated 广播
+    // 1. 同步更新 NewsService、StateManager、单次写入 data/news.json（含 editionId/harvestId/lastUpdated）并触发单次 news-updated 广播
     if (newsAgentService) {
         newsAgentService.lastSourceStats = normalizedStats;
-        await newsAgentService._publishNewsSnapshot(
-            normalizedNews,
-            normalizedFullPool,
-            normalizedStats,
-            timestamp,
-            'completed'
-        );
-    } else if (newsService && stateManager) {
-        await newsService.saveLocalData(normalizedNews);
-        stateManager.set('collectionPhase', 'completed', false);
-        stateManager.set('sourceStats', normalizedStats, false);
-        stateManager.updateNewsData(normalizedNews, normalizedFullPool, nowIso);
     }
 
-    if (editionId && config.storage?.newsFile) {
+    const effectiveNewsService = newsService || newsAgentService?.newsService || null;
+    const sharesStateManager = Boolean(
+        stateManager &&
+        effectiveNewsService &&
+        effectiveNewsService.stateManager === stateManager
+    );
+    if (effectiveNewsService && !sharesStateManager) {
+        effectiveNewsService.setNewsData(normalizedNews);
+        effectiveNewsService.setLastUpdated(timestamp);
+    }
+
+    const newsFileMeta = {
+        ...(editionId ? { editionId } : {}),
+        ...(newsDomain.harvestId ? { harvestId: newsDomain.harvestId } : {})
+    };
+    if (effectiveNewsService && typeof effectiveNewsService.saveLocalData === 'function') {
+        await effectiveNewsService.saveLocalData(normalizedNews, nowIso, newsFileMeta);
+    } else if (config.storage?.newsFile) {
         await writeJsonFile(config.storage.newsFile, {
-            editionId,
-            ...(newsDomain.harvestId ? { harvestId: newsDomain.harvestId } : {}),
+            ...newsFileMeta,
             news: normalizedNews,
             lastUpdated: nowIso,
             total: normalizedNews.length
@@ -177,14 +189,28 @@ async function applyNewsAndSummaryDomain(
     }
 
     if (stateManager) {
-        stateManager.set('lastUpdated', nowIso, false);
-        stateManager.set('lastSnapshotPublishedAt', nowIso, false);
+        stateManager.set('collectionPhase', 'completed', false);
+        stateManager.set('sourceStats', normalizedStats, false);
         if (publishedBy) {
             stateManager.set('lastPublishedBy', publishedBy, false);
         }
         if (editionId) {
             stateManager.set('lastEditionId', editionId, false);
         }
+        stateManager.updateNewsData(normalizedNews, normalizedFullPool, nowIso);
+        stateManager.set('lastUpdated', nowIso, false);
+        stateManager.set('lastSnapshotPublishedAt', nowIso, false);
+    }
+
+    if (io && !hasStateListener(stateManager, 'newsData-changed')) {
+        io.emit('news-updated', {
+            success: true,
+            phase: 'completed',
+            total: normalizedNews.length,
+            totalPool: normalizedFullPool.length,
+            lastUpdated: nowIso,
+            sourceStats: normalizedStats
+        });
     }
 
     // 2. 处理并持久化今日深度综述（始终通过 renderSafeSummaryHtml 在本地重建安全 HTML）
@@ -592,8 +618,24 @@ class GitHubSyncManager {
         this.lastSyncMode = null;
         this.lastEtag = null;
         this.etagCache = new Map();
+        this.maxEtagCacheEntries = Math.max(1, Number(options.maxEtagCacheEntries) || MAX_ETAG_CACHE_ENTRIES);
+        this.dnsLookup = options.dnsLookup || null;
+        this.httpGet = options.httpGet || null;
         this._syncStateLoaded = false;
         this._persistedState = { version: SNAPSHOT_SCHEMA_VERSION, sources: {} };
+    }
+
+    _setEtagCache(key, value) {
+        if (this.etagCache.has(key)) {
+            this.etagCache.delete(key);
+        } else {
+            while (this.etagCache.size >= this.maxEtagCacheEntries) {
+                const oldestKey = this.etagCache.keys().next().value;
+                if (oldestKey === undefined) break;
+                this.etagCache.delete(oldestKey);
+            }
+        }
+        this.etagCache.set(key, value);
     }
 
     resolveTargetSnapshotUrl(customSnapshotUrl = null) {
@@ -698,10 +740,14 @@ class GitHubSyncManager {
             err.statusCode = 400;
             throw err;
         }
+        validateSnapshotUrl(cleanTarget, { allowLocal: options.allowLocal });
 
         const useEtag = options.useEtag !== false && !options.force && !options.expectedSha256;
         const expectedSha = options.expectedSha256 ? String(options.expectedSha256).trim().toLowerCase() : null;
         const accept404 = Boolean(options.accept404);
+        const httpGet = options.httpGet || this.httpGet || ((url, reqCfg) => axios.get(url, reqCfg));
+        const dnsLookup = options.dnsLookup || this.dnsLookup || undefined;
+        const MAX_REDIRECT_HOPS = 3;
         const candidates = this.buildCandidateEndpoints(cleanTarget);
         let lastError = null;
         let all404 = true;
@@ -730,22 +776,48 @@ class GitHubSyncManager {
                 reqHeaders['If-None-Match'] = effectiveEtag;
             }
 
-            let isLocalHost = false;
             try {
-                const host = new URL(requestUrl).hostname.toLowerCase();
-                isLocalHost = host === '127.0.0.1' || host === 'localhost' || host === '::1';
-            } catch (_) {}
+                let currentUrl = requestUrl;
+                let response = null;
+                for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+                    const targetCheck = await validateSnapshotTarget(currentUrl, {
+                        allowLocal: options.allowLocal,
+                        dnsLookup
+                    });
+                    const pinnedLookup = createPinnedLookup(
+                        targetCheck.bareHost,
+                        targetCheck.resolvedAddresses || targetCheck.resolvedAddress
+                    );
+                    const bareReqHost = targetCheck.bareHost.replace(/^\[|\]$/g, '').toLowerCase();
+                    const isLocalHost = bareReqHost === '127.0.0.1' || bareReqHost === 'localhost' || bareReqHost === '::1';
 
-            try {
-                const response = await axios.get(requestUrl, {
-                    timeout: 15000,
-                    httpsAgent: getHttpsAgent({ keepAlive: true }),
-                    responseType: 'text',
-                    transformResponse: [(data) => data],
-                    validateStatus: (status) => (status >= 200 && status < 300) || status === 304 || (accept404 && status === 404),
-                    headers: reqHeaders,
-                    ...(isLocalHost ? { proxy: false } : {})
-                });
+                    response = await httpGet(currentUrl, {
+                        timeout: 15000,
+                        maxRedirects: 0,
+                        httpsAgent: getHttpsAgent({ keepAlive: true }),
+                        lookup: pinnedLookup,
+                        responseType: 'text',
+                        transformResponse: [(data) => data],
+                        validateStatus: (status) => (status >= 200 && status < 400) || (accept404 && status === 404),
+                        headers: reqHeaders,
+                        ...(isLocalHost ? { proxy: false } : {})
+                    });
+
+                    if (response.status === 304) {
+                        break;
+                    }
+                    if (response.status >= 300 && response.status < 400) {
+                        const location = response.headers?.location || response.headers?.Location;
+                        if (!location || hop >= MAX_REDIRECT_HOPS) {
+                            const redirErr = new Error(`快照源重定向次数超限或缺少 Location (${currentUrl})`);
+                            redirErr.statusCode = 502;
+                            throw redirErr;
+                        }
+                        currentUrl = new URL(String(location), currentUrl).toString();
+                        continue;
+                    }
+                    break;
+                }
 
                 if (response.status === 404 && accept404) {
                     lastError = Object.assign(new Error(`HTTP 404: ${candidate.url}`), { statusCode: 404 });
@@ -816,7 +888,7 @@ class GitHubSyncManager {
                 const responseEtag = String(response.headers?.etag || response.headers?.ETag || '').trim() || null;
                 if (responseEtag && !expectedSha) {
                     this.lastEtag = responseEtag;
-                    this.etagCache.set(candidate.url, {
+                    this._setEtagCache(candidate.url, {
                         etag: responseEtag,
                         data: parsed,
                         publishedAt: parsed.publishedAt || parsed.lastUpdated || null,
@@ -855,18 +927,91 @@ class GitHubSyncManager {
         const finalErr = new Error(lastError?.message || `无法从 ${cleanTarget} 拉取快照`);
         finalErr.statusCode = lastError?.statusCode || 502;
         if (lastError?.code) finalErr.code = lastError.code;
+        if (lastError?.isValidationError) finalErr.isValidationError = true;
         throw finalErr;
     }
 
     /**
-     * 向后兼容接口：拉取完整快照 JSON（供旧分支/单文件 mock 或直接调用方使用）
+     * 拉取完整快照 JSON：自动识别 Schema v3.0 `manifest.json` 并按 SHA-256 拉取重组分域文件 (`news.json` + 可选 `pulse.json` / `audio.json`)，
+     * 同时向后兼容单文件 `latest.json` 快照（含 `news` / `articles` 数组）。
      */
     async fetchRemoteSnapshot(customSnapshotUrl = null, options = {}) {
         const targetUrl = this.resolveTargetSnapshotUrl(customSnapshotUrl);
-        return await this.fetchRemoteFile(targetUrl, {
+        const res = await this.fetchRemoteFile(targetUrl, {
             ...options,
-            validatePayload: (parsed) => Array.isArray(parsed.news) || Array.isArray(parsed.articles)
+            validatePayload: (parsed) => Boolean(
+                parsed &&
+                (parsed.domains?.news?.file || Array.isArray(parsed.news) || Array.isArray(parsed.articles))
+            )
         });
+
+        if (res.notModified || !res.data) {
+            return res;
+        }
+
+        if (res.data.domains?.news?.file) {
+            const manifest = res.data;
+            const remoteNewsMeta = manifest.domains.news;
+            const remotePulseMeta = manifest.domains.pulse || null;
+            const remoteAudioMeta = manifest.domains.audio || null;
+
+            const [newsRes, pulseRes, audioRes] = await Promise.all([
+                this.fetchRemoteFile(deriveSiblingFileUrl(targetUrl, remoteNewsMeta.file), {
+                    expectedSha256: remoteNewsMeta.sha256 || undefined,
+                    useEtag: false,
+                    allowLocal: options.allowLocal,
+                    dnsLookup: options.dnsLookup,
+                    httpGet: options.httpGet,
+                    validatePayload: (p) => Array.isArray(p.news) && p.news.length > 0
+                }),
+                remotePulseMeta?.file
+                    ? this.fetchRemoteFile(deriveSiblingFileUrl(targetUrl, remotePulseMeta.file), {
+                        expectedSha256: remotePulseMeta.sha256 || undefined,
+                        useEtag: false,
+                        allowLocal: options.allowLocal,
+                        dnsLookup: options.dnsLookup,
+                        httpGet: options.httpGet,
+                        validatePayload: (p) => Array.isArray(p.issues) && p.issues.length > 0
+                    }).catch((err) => {
+                        logger.warn('GITHUB-SYNC', `fetchRemoteSnapshot 拉取可选域 pulse.json 失败，已降级保留 news: ${err.message}`);
+                        return null;
+                    })
+                    : Promise.resolve(null),
+                remoteAudioMeta?.file
+                    ? this.fetchRemoteFile(deriveSiblingFileUrl(targetUrl, remoteAudioMeta.file), {
+                        expectedSha256: remoteAudioMeta.sha256 || undefined,
+                        useEtag: false,
+                        allowLocal: options.allowLocal,
+                        dnsLookup: options.dnsLookup,
+                        httpGet: options.httpGet,
+                        validatePayload: (p) => Boolean(p && typeof p.tracks === 'object')
+                    }).catch((err) => {
+                        logger.warn('GITHUB-SYNC', `fetchRemoteSnapshot 拉取可选域 audio.json 失败，已降级保留 news: ${err.message}`);
+                        return null;
+                    })
+                    : Promise.resolve(null)
+            ]);
+
+            const combined = reassembleCombinedSnapshot({
+                manifest,
+                newsDomain: newsRes?.data || null,
+                pulseDomain: pulseRes?.data || null,
+                audioDomain: audioRes?.data || null
+            });
+            if (!combined) {
+                const err = new Error('无法重组 v3.0 分域快照数据');
+                err.statusCode = 502;
+                throw err;
+            }
+            return {
+                ...res,
+                data: combined,
+                rawText: JSON.stringify(combined),
+                viaManifest: true
+            };
+        }
+
+        return res;
     }
 
     async pullAndApply(options = {}) {

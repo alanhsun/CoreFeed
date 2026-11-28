@@ -26,7 +26,7 @@ const {
 } = require('./middleware/error_handler');
 const { isOriginAllowed, getAllowedCorsOrigins } = require('./middleware/auth');
 const { compressionMiddleware } = require('./middleware/compression');
-const { serializeForScript, sanitizeHttpUrl } = require('./utils/helpers');
+const { serializeForScript, sanitizeHttpUrl, readJsonFile } = require('./utils/helpers');
 const { renderSafeSummaryHtml } = require('./utils/editorial_formatter');
 
 const NewsService = require('./services/news_service');
@@ -45,10 +45,39 @@ setupGlobalErrorHandlers();
 const app = express();
 app.disable('x-powered-by');
 
+const rawTrustProxy = String(process.env.TRUST_PROXY || '').trim();
+if (rawTrustProxy) {
+    if (/^\d+$/.test(rawTrustProxy)) {
+        app.set('trust proxy', parseInt(rawTrustProxy, 10));
+    } else if (rawTrustProxy.toLowerCase() === 'true') {
+        app.set('trust proxy', true);
+    } else if (rawTrustProxy.toLowerCase() === 'false') {
+        app.set('trust proxy', false);
+    } else {
+        app.set('trust proxy', rawTrustProxy);
+    }
+}
+
+const DEFAULT_CONTENT_SECURITY_POLICY = [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' https: http: data:",
+    "media-src 'self'",
+    "connect-src 'self' ws: wss:",
+    "font-src 'self' data:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "frame-ancestors 'self'"
+].join('; ');
+
 app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    if (req.path !== '/api/image-proxy') {
+        res.setHeader('Content-Security-Policy', DEFAULT_CONTENT_SECURITY_POLICY);
+    }
     next();
 });
 
@@ -345,18 +374,38 @@ io.on('connection', (socket) => {
     });
 });
 
+let stateSaveInterval = null;
+
 async function startServer() {
     try {
         await stateManager.loadFromFile();
-        stateManager.set('isUpdating', false, false);
-        stateManager.set('collectionPhase', 'idle', false);
+        if (stateManager.get('isUpdating') !== false) {
+            stateManager.set('isUpdating', false, false);
+        }
+        if (stateManager.get('collectionPhase') !== 'idle') {
+            stateManager.set('collectionPhase', 'idle', false);
+        }
 
-        await newsService.loadLocalData();
+        const currentNewsData = stateManager.get('newsData');
+        if (!Array.isArray(currentNewsData) || currentNewsData.length === 0) {
+            await newsService.loadLocalData();
+        } else if (!stateManager.get('allEnhancedNews') || stateManager.get('allEnhancedNews').length === 0) {
+            stateManager.set('allEnhancedNews', currentNewsData, false);
+        }
+
+        if (!stateManager.get('summaryArticle') && config.storage?.summaryFile) {
+            try {
+                const summaryData = await readJsonFile(config.storage.summaryFile);
+                if (summaryData && summaryData.article && !stateManager.get('summaryArticle')) {
+                    stateManager.set('summaryArticle', summaryData.article, false);
+                }
+            } catch (_) {}
+        }
 
         if (!stateManager.get('socialPulse')) {
             const localPulse = await socialPulseService.loadLocalBundle();
             if (localPulse) {
-                stateManager.updateSocialPulse(localPulse);
+                stateManager.updateSocialPulse(localPulse, false);
             } else if (
                 process.env.NODE_ENV !== 'test' &&
                 (process.env.SOCIAL_PULSE_WORKSPACE || config.socialPulse?.workspaceDir)
@@ -374,26 +423,12 @@ async function startServer() {
             }
         }
 
-        const currentNewsData = stateManager.get('newsData');
-        if (!currentNewsData || currentNewsData.length === 0) {
-            const localNews = newsService.getNewsData();
-            const lastUpdated = newsService.getLastUpdated();
-            if (localNews && localNews.length > 0) {
-                stateManager.updateNewsData(localNews, localNews);
-                if (lastUpdated) {
-                    stateManager.set('lastUpdated', lastUpdated);
-                }
-            }
-        } else if (!stateManager.get('allEnhancedNews') || stateManager.get('allEnhancedNews').length === 0) {
-            stateManager.set('allEnhancedNews', currentNewsData, false);
-        }
-
         const finalNewsData = stateManager.get('newsData');
         logger.info('SYSTEM', '本地新闻快照加载完成', {
             count: finalNewsData?.length || 0
         });
 
-        server.listen(config.server.port, () => {
+        server.listen(config.server.port, config.server.host, () => {
             const os = require('os');
             const networkInterfaces = os.networkInterfaces();
             let networkHost = 'localhost';
@@ -435,24 +470,57 @@ async function startServer() {
             }
         });
 
-        setInterval(async () => {
-            await stateManager.saveToFile();
+        if (stateSaveInterval) {
+            clearInterval(stateSaveInterval);
+        }
+        stateSaveInterval = setInterval(async () => {
+            try {
+                await stateManager.saveToFile(null, { onlyIfDirty: true });
+            } catch (saveErr) {
+                logger.error('STATE', '定时保存状态失败', saveErr.message);
+            }
         }, 5 * 60 * 1000);
+        if (typeof stateSaveInterval.unref === 'function') {
+            stateSaveInterval.unref();
+        }
     } catch (error) {
         logger.error('SERVER', '启动服务器失败', error.message);
         process.exit(1);
     }
 }
 
+let isShuttingDown = false;
+
 async function gracefulShutdown(signal) {
+    if (isShuttingDown) {
+        logger.debug('SERVER', `忽略重复关闭信号 ${signal}（优雅关闭进行中）`);
+        return;
+    }
+    isShuttingDown = true;
     logger.info('SERVER', `收到 ${signal} 信号，正在优雅关闭服务器...`);
+    const forceExitTimer = setTimeout(() => {
+        logger.warn('SERVER', '优雅关闭超时，强制退出进程');
+        process.exit(1);
+    }, 5000);
+    if (typeof forceExitTimer.unref === 'function') {
+        forceExitTimer.unref();
+    }
     try {
-        await stateManager.saveToFile();
+        if (stateSaveInterval) {
+            clearInterval(stateSaveInterval);
+            stateSaveInterval = null;
+        }
+        await stateManager.saveToFile(null, { onlyIfDirty: true });
         if (scheduleManager) scheduleManager.stop();
         if (io) io.close();
+        if (typeof server.closeAllConnections === 'function') {
+            server.closeAllConnections();
+        }
         await new Promise((resolve) => server.close(resolve));
+        clearTimeout(forceExitTimer);
         process.exit(0);
-    } catch (error) {
+    } catch (_error) {
+        clearTimeout(forceExitTimer);
         process.exit(1);
     }
 }

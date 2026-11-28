@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 CoreFeed × Hermes Agent 技能 Windows PowerShell 一键安装脚本 (integrations/hermes-skill/install.ps1)
 支持 Windows 原生 ~/.hermes 安装，并自动检测本机 WSL2 中的 ~/.hermes 同步安装。
@@ -12,11 +12,59 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$RawSkillBase = if ($env:COREFEED_RAW_SKILL_BASE) {
-    $env:COREFEED_RAW_SKILL_BASE
+$CoreFeedRepo = if ($env:COREFEED_REPO -and -not [string]::IsNullOrWhiteSpace($env:COREFEED_REPO)) {
+    $env:COREFEED_REPO.Trim().Trim("/")
 } else {
-    "https://raw.githubusercontent.com/alanhsun/CoreFeed/main/integrations/hermes-skill/corefeed-news"
+    "alanhsun/CoreFeed"
 }
+
+$RawSkillBase = if ($env:COREFEED_RAW_SKILL_BASE) {
+    $env:COREFEED_RAW_SKILL_BASE.TrimEnd("/")
+} else {
+    "https://raw.githubusercontent.com/$CoreFeedRepo/main/integrations/hermes-skill/corefeed-news"
+}
+
+function Fetch-SkillAsset {
+    param(
+        [string]$AssetRel,
+        [string]$AssetName,
+        [string]$DestPath
+    )
+    if ($CoreFeedUrl) {
+        $LanBase = $CoreFeedUrl.TrimEnd("/")
+        $LanUrl = "$LanBase/api/ai/hermes-skill/$AssetName"
+        try {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 4 -Uri $LanUrl -OutFile $DestPath
+            if ((Test-Path $DestPath) -and ((Get-Item $DestPath).Length -gt 0)) {
+                return
+            }
+        } catch {
+            # Fall back to GitHub raw URL when LAN CoreFeed is unreachable
+        }
+    }
+    Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Uri "$RawSkillBase/$AssetRel" -OutFile $DestPath
+}
+
+function Escape-PosixSingleQuoted {
+    param([string]$Value)
+    if ($null -eq $Value) { return "" }
+    return ($Value -replace "'", "'\''")
+}
+
+function Assert-SafeParamValue {
+    param(
+        [string]$Name,
+        [string]$Value
+    )
+    if ([string]::IsNullOrEmpty($Value)) { return }
+    if ($Value -match '["\x00-\x1F\x7F]') {
+        throw "参数 $Name 包含非法字符（双引号或换行/控制字符），已拒绝执行。"
+    }
+}
+
+Assert-SafeParamValue -Name "COREFEED_REPO" -Value $CoreFeedRepo
+Assert-SafeParamValue -Name "CoreFeedUrl" -Value $CoreFeedUrl
+Assert-SafeParamValue -Name "XiaoAiUrl" -Value $XiaoAiUrl
 
 $ResolvedHermesHome = if ($HermesHome) {
     $HermesHome
@@ -41,8 +89,8 @@ if ($LocalSkillDir -and (Test-Path (Join-Path $LocalSkillDir "SKILL.md")) -and (
     Copy-Item -Force (Join-Path $LocalSkillDir "SKILL.md") $SkillMdDest
     Copy-Item -Force (Join-Path $LocalSkillDir "scripts\corefeed_cli.py") $CliPyDest
 } else {
-    Invoke-WebRequest -UseBasicParsing -Uri "$RawSkillBase/SKILL.md" -OutFile $SkillMdDest
-    Invoke-WebRequest -UseBasicParsing -Uri "$RawSkillBase/scripts/corefeed_cli.py" -OutFile $CliPyDest
+    Fetch-SkillAsset -AssetRel "SKILL.md" -AssetName "SKILL.md" -DestPath $SkillMdDest
+    Fetch-SkillAsset -AssetRel "scripts/corefeed_cli.py" -AssetName "corefeed_cli.py" -DestPath $CliPyDest
 }
 
 # 若 Windows 本机只有 python 而无 python3，自动适配 SKILL.md 中的命令前缀
@@ -71,23 +119,28 @@ function Set-DotEnvKey {
     if ($ParentDir -and -not (Test-Path $ParentDir)) {
         New-Item -ItemType Directory -Force -Path $ParentDir | Out-Null
     }
-    $Lines = @()
+    $Lines = New-Object 'System.Collections.Generic.List[string]'
     if (Test-Path $FilePath) {
-        $Lines = [System.IO.File]::ReadAllLines($FilePath, [System.Text.Encoding]::UTF8)
+        foreach ($ExistingLine in [System.IO.File]::ReadAllLines($FilePath, [System.Text.Encoding]::UTF8)) {
+            $Lines.Add($ExistingLine)
+        }
     }
     $Found = $false
-    $Updated = foreach ($Line in $Lines) {
+    $Updated = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($Line in $Lines) {
         if ($Line -match "^\s*(export\s+)?$([regex]::Escape($Key))=") {
-            $Found = $true
-            "$Key=`"$Value`""
+            if (-not $Found) {
+                $Updated.Add("$Key=`"$Value`"")
+                $Found = $true
+            }
         } else {
-            $Line
+            $Updated.Add($Line)
         }
     }
     if (-not $Found) {
-        $Updated += "$Key=`"$Value`""
+        $Updated.Add("$Key=`"$Value`"")
     }
-    [System.IO.File]::WriteAllLines($FilePath, $Updated, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllLines($FilePath, $Updated.ToArray(), (New-Object System.Text.UTF8Encoding($false)))
 }
 
 if ($CoreFeedUrl) {
@@ -108,13 +161,29 @@ if ($CoreFeedUrl -or $XiaoAiUrl) {
 if (-not $HermesHome -and (Get-Command wsl -ErrorAction SilentlyContinue)) {
     try {
         $WslCheck = wsl sh -c 'if [ -d "$HOME/.hermes" ]; then printf "yes"; fi' 2>$null
-        if ($WslCheck -eq "yes") {
-            $InstallShUrl = "https://raw.githubusercontent.com/alanhsun/CoreFeed/main/integrations/hermes-skill/install.sh"
+        if ($LASTEXITCODE -eq 0 -and $WslCheck -eq "yes") {
+            Assert-SafeParamValue -Name "COREFEED_REPO" -Value $CoreFeedRepo
+            Assert-SafeParamValue -Name "CoreFeedUrl" -Value $CoreFeedUrl
+            Assert-SafeParamValue -Name "XiaoAiUrl" -Value $XiaoAiUrl
+            $InstallShUrl = "https://raw.githubusercontent.com/$CoreFeedRepo/main/integrations/hermes-skill/install.sh"
+            $SafeInstallShUrl = Escape-PosixSingleQuoted $InstallShUrl
+            $SafeCoreFeedRepo = Escape-PosixSingleQuoted $CoreFeedRepo
             $WslArgs = "--skip-check"
-            if ($CoreFeedUrl) { $WslArgs += " --corefeed-url '$CoreFeedUrl'" }
-            if ($XiaoAiUrl) { $WslArgs += " --xiaoai-url '$XiaoAiUrl'" }
-            wsl sh -c "wget -qO /tmp/cf-hermes-install.sh '$InstallShUrl' 2>/dev/null || curl -fsSL '$InstallShUrl' -o /tmp/cf-hermes-install.sh; sh /tmp/cf-hermes-install.sh $WslArgs; rm -f /tmp/cf-hermes-install.sh"
-            Write-Host "✅ 检测到 WSL2 中的 ~/.hermes，已完成同步安装"
+            if ($CoreFeedUrl) {
+                $SafeCoreFeedUrl = Escape-PosixSingleQuoted $CoreFeedUrl
+                $WslArgs += " --corefeed-url '$SafeCoreFeedUrl'"
+            }
+            if ($XiaoAiUrl) {
+                $SafeXiaoAiUrl = Escape-PosixSingleQuoted $XiaoAiUrl
+                $WslArgs += " --xiaoai-url '$SafeXiaoAiUrl'"
+            }
+            $WslCmd = '(wget -qO /tmp/cf-hermes-install.sh ''{0}'' 2>/dev/null || curl -fsSL ''{0}'' -o /tmp/cf-hermes-install.sh) && COREFEED_REPO=''{1}'' sh /tmp/cf-hermes-install.sh {2}; _rc=$?; rm -f /tmp/cf-hermes-install.sh; exit $_rc' -f $SafeInstallShUrl, $SafeCoreFeedRepo, $WslArgs
+            wsl sh -c $WslCmd
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "✅ 检测到 WSL2 中的 ~/.hermes，已完成同步安装"
+            } else {
+                Write-Warning "⚠️ WSL2 同步安装失败 (exit=$LASTEXITCODE)，请稍后在 WSL 内手动运行 install.sh"
+            }
         }
     } catch {
         # Ignore WSL inactive errors

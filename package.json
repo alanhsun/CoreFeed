@@ -31,7 +31,7 @@
     "ag:tts:news": "node scripts/ag-tts.js --mode=news",
     "ag:tts:pulse": "node scripts/ag-tts.js --mode=pulse",
     "ag:tts:both": "node scripts/ag-tts.js --mode=both",
-    "lint": "eslint .",
+    "lint": "eslint . --max-warnings=0",
     "check:security": "npm audit --omit=dev --audit-level=moderate",
     "check:ci": "npm run lint && npm run check:security && npm test",
     "test": "node --test --test-concurrency=1 tests/ag_pipeline.test.js tests/social_pulse_integration.test.js tests/audio_broadcast_integration.test.js tests/ai_briefing_hermes.test.js tests/deploy_router.test.js tests/security_hardening.test.js tests/pipeline_integrity_tls.test.js tests/snapshot_slim_incremental.test.js tests/engineering_phase4.test.js",
