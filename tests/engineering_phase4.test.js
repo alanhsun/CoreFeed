@@ -391,7 +391,9 @@ print(json.dumps({"snapshot_base": mod._resolve_snapshot_raw_base()}))
         // Dockerfile & entrypoint
         assert.ok(dockerfile.includes('FROM node:22-alpine3.21'), 'Dockerfile must pin node:22-alpine3.21');
         assert.ok(dockerfile.includes('su-exec'), 'Dockerfile must install su-exec');
-        assert.ok(dockerfile.includes('COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh'));
+        assert.ok(dockerfile.includes('COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh'));
+        assert.ok(dockerfile.includes('chmod 755 /usr/local/bin/docker-entrypoint.sh'));
+        assert.ok(!dockerfile.includes('--chmod='), 'Dockerfile must remain compatible with legacy Docker builders without BuildKit');
         assert.ok(dockerfile.includes('ENTRYPOINT ["docker-entrypoint.sh"]'));
         assert.ok(dockerfile.includes('CMD ["node", "server.js"]'));
         assert.ok(dockerfile.includes('chown -R node:node /app'));
@@ -414,6 +416,6 @@ print(json.dumps({"snapshot_base": mod._resolve_snapshot_raw_base()}))
         assert.ok(testWorkflow.includes('scripts/ag-generate-tts.py'));
 
         assert.ok(dockerWorkflow.includes('uses: ./.github/workflows/test.yml'), 'docker-publish.yml must reuse test.yml');
-        assert.ok(dockerWorkflow.includes('/api/health') && dockerWorkflow.includes('NODE_UID') && dockerWorkflow.includes('SKILL.md'));
+        assert.ok(dockerWorkflow.includes('/api/health') && dockerWorkflow.includes('NODE_UID') && dockerWorkflow.includes('/api/market'));
     });
 });

@@ -27,8 +27,8 @@ COPY package*.json ./
 RUN npm ci --omit=dev && \
     npm cache clean --force
 
-# 安装非 root 降权入口脚本（确保跨平台检出均具备可执行权限与纯 LF 换行防呆）
-COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+# 安装非 root 降权入口脚本（兼容未启用 BuildKit 的软路由 legacy Docker builder，确保可执行权限与纯 LF 换行）
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh && chmod 755 /usr/local/bin/docker-entrypoint.sh
 
 # 复制应用代码并归属至内置非 root 用户 node (UID 1000)
