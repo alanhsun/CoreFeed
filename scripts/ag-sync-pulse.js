@@ -23,6 +23,7 @@ const { readJsonFile, writeJsonFile } = require('../utils/helpers');
 const { getHttpsAgent, isLocalOrLanUrl } = require('../utils/network_config');
 const stateManager = require('../services/state_manager');
 const { SocialPulseService, getDefaultExternalPulseDir } = require('../services/social_pulse_service');
+const { MarketBriefService, normalizeMarketBriefBundle } = require('../services/market_brief_service');
 const { AudioBroadcastService, normalizeAudioBroadcastBundle } = require('../services/audio_broadcast_service');
 const {
     publishSnapshotToGitHub,
@@ -289,6 +290,18 @@ function mergeAudioForPulseSync(baseAudio, localAudio, baseEditionId) {
         mergedTracks.pulse = baseAudio.tracks.pulse;
     }
 
+    const baseMarket = baseAudio?.tracks?.market || null;
+    const localMarket = localAudio?.tracks?.market || null;
+    if (baseMarket && localMarket) {
+        const baseGen = Date.parse(baseMarket.generatedAt || '') || 0;
+        const localGen = Date.parse(localMarket.generatedAt || '') || 0;
+        mergedTracks.market = localGen >= baseGen ? localMarket : baseMarket;
+    } else if (baseMarket) {
+        mergedTracks.market = baseMarket;
+    } else if (localMarket) {
+        mergedTracks.market = localMarket;
+    }
+
     if (Object.keys(mergedTracks).length === 0) return null;
     return normalizeAudioBroadcastBundle({
         updatedAt: localAudio?.updatedAt || baseAudio?.updatedAt || new Date().toISOString(),
@@ -323,6 +336,9 @@ async function runSyncPulse(customOptions = {}) {
         throw new Error('未找到可合并的欧美社媒热议精编数据（请检查 欧美社媒热议/data/digests 目录或 --file 参数）');
     }
 
+    const marketService = new MarketBriefService(null, stateManager);
+    const localMarketBundle = await marketService.loadLocalBundle();
+
     const audioBroadcastService = new AudioBroadcastService(null, stateManager);
     const localAudioBundle = customOptions.audioBroadcast
         ? normalizeAudioBroadcastBundle(customOptions.audioBroadcast)
@@ -356,6 +372,11 @@ async function runSyncPulse(customOptions = {}) {
                 break;
             }
 
+            const effectiveMarket = baseSnap.marketBrief
+                ? normalizeMarketBriefBundle(baseSnap.marketBrief, {
+                    updatedAt: baseSnap.marketBriefUpdatedAt || baseSnap.marketBrief.updatedAt
+                })
+                : localMarketBundle;
             const mergedAudio = mergeAudioForPulseSync(baseSnap.audioBroadcast, localAudioBundle, baseSnap.editionId);
             const combinedPayload = {
                 ...baseSnap,
@@ -366,6 +387,10 @@ async function runSyncPulse(customOptions = {}) {
                 socialPulse,
                 socialPulseUpdatedAt: socialPulse.updatedAt
             };
+            if (effectiveMarket && effectiveMarket.issueCount > 0) {
+                combinedPayload.marketBrief = effectiveMarket;
+                combinedPayload.marketBriefUpdatedAt = effectiveMarket.updatedAt;
+            }
             if (mergedAudio && mergedAudio.trackCount > 0) {
                 combinedPayload.audioBroadcast = mergedAudio;
                 combinedPayload.audioBroadcastUpdatedAt = mergedAudio.updatedAt;

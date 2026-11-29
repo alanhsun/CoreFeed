@@ -186,6 +186,12 @@ function buildConfig() {
             workspaceDir: getConfig('SOCIAL_PULSE_WORKSPACE', '')
         },
 
+        // 全球金融交易市场概况 (Gemini TradingAgents Brief) 聚合配置
+        marketBrief: {
+            maxIssues: getNumberConfig('MARKET_BRIEF_MAX_ISSUES', 14),
+            workspaceDir: getConfig('MARKET_BRIEF_WORKSPACE', '')
+        },
+
         // 数据存储配置
         storage: {
             dataDir: path.join(__dirname, '..', 'data'),
@@ -195,6 +201,7 @@ function buildConfig() {
             syncStateFile: path.join(__dirname, '..', 'data', 'sync_state.json'),
             summaryFile: path.join(__dirname, '..', 'data', 'summary.json'),
             socialPulseFile: path.join(__dirname, '..', 'data', 'social_pulse.json'),
+            marketBriefFile: path.join(__dirname, '..', 'data', 'market_brief.json'),
             audioBroadcastFile: path.join(__dirname, '..', 'data', 'audio_broadcast.json'),
             settingsFile: SETTINGS_FILE_PATH
         },

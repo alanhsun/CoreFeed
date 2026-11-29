@@ -19,14 +19,16 @@ const { validateSnapshotTarget, createPinnedLookup } = require('../routes/image_
 
 const MAX_AUDIO_REDIRECT_HOPS = 3;
 
-const VALID_TRACK_KEYS = ['news', 'pulse'];
+const VALID_TRACK_KEYS = ['news', 'pulse', 'market'];
 const TRACK_SNAPSHOT_FILENAMES = {
     news: 'briefing-news.mp3',
-    pulse: 'briefing-pulse.mp3'
+    pulse: 'briefing-pulse.mp3',
+    market: 'briefing-market.mp3'
 };
 const TRACK_DEFAULT_LABELS = {
     news: '全球要闻播报',
-    pulse: '欧美社媒早班车'
+    pulse: '欧美社媒早班车',
+    market: '全球市场速览'
 };
 
 function computeBufferSha256(buf) {

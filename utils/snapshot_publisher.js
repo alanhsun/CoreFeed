@@ -11,7 +11,6 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const config = require('../config');
-const { buildSnapshotBriefingFiles } = require('./briefing_formatter');
 const { TRACK_SNAPSHOT_FILENAMES } = require('../services/audio_broadcast_service');
 const {
     SNAPSHOT_SCHEMA_VERSION,
@@ -99,18 +98,22 @@ function readSnapshotFromGitRef(repoDir, refPrefix) {
         const pulseDomain = manifest.domains.pulse?.file
             ? readGitRefJson(repoDir, refPrefix, manifest.domains.pulse.file)
             : null;
+        const marketDomain = manifest.domains.market?.file
+            ? readGitRefJson(repoDir, refPrefix, manifest.domains.market.file)
+            : null;
         const audioDomain = manifest.domains.audio?.file
             ? readGitRefJson(repoDir, refPrefix, manifest.domains.audio.file)
             : null;
         if (newsDomain) {
-            return reassembleCombinedSnapshot({ manifest, newsDomain, pulseDomain, audioDomain });
+            return reassembleCombinedSnapshot({ manifest, newsDomain, pulseDomain, marketDomain, audioDomain });
         }
     }
     const directNews = readGitRefJson(repoDir, refPrefix, 'news.json');
     if (directNews && Array.isArray(directNews.news)) {
         const pulseDomain = readGitRefJson(repoDir, refPrefix, 'pulse.json');
+        const marketDomain = readGitRefJson(repoDir, refPrefix, 'market.json');
         const audioDomain = readGitRefJson(repoDir, refPrefix, 'audio.json');
-        return reassembleCombinedSnapshot({ newsDomain: directNews, pulseDomain, audioDomain });
+        return reassembleCombinedSnapshot({ newsDomain: directNews, pulseDomain, marketDomain, audioDomain });
     }
     // 兼容从历史 v2 分支迁移前的首次拉取
     return readGitRefJson(repoDir, refPrefix, 'latest.json');
@@ -173,7 +176,7 @@ function fetchRemoteSnapshotViaGit(options = {}) {
 }
 
 /**
- * 使用 Git Plumbing 命令将精编分域快照 (manifest.json / news.json / pulse.json / audio.json / briefing.* / *.mp3)
+ * 使用 Git Plumbing 命令将精编分域快照 (manifest.json / news.json / pulse.json / market.json / audio.json / *.mp3)
  * 写入独立孤儿分支 (默认 ag-snapshot) 并推送到远端仓库（不再生成冗余的 latest.json）
  */
 function publishSnapshotToGitHub(snapshotPayload, options = {}) {
@@ -268,20 +271,16 @@ function publishSnapshotToGitHub(snapshotPayload, options = {}) {
         treeFiles.set('pulse.json', pulseBlobSha);
     }
 
+    let marketBlobSha = null;
+    if (artifacts.marketJson) {
+        marketBlobSha = runGit(['hash-object', '-w', '--stdin'], artifacts.marketJson);
+        treeFiles.set('market.json', marketBlobSha);
+    }
+
     let audioBlobMetaSha = null;
     if (artifacts.audioJson) {
         audioBlobMetaSha = runGit(['hash-object', '-w', '--stdin'], artifacts.audioJson);
         treeFiles.set('audio.json', audioBlobMetaSha);
-    }
-
-    let briefingJsonBlobSha = null;
-    let briefingMdBlobSha = null;
-    if (options.includeBriefingFiles !== false) {
-        const { briefingJson, briefingMarkdown } = buildSnapshotBriefingFiles(artifacts.combinedPayload);
-        briefingJsonBlobSha = runGit(['hash-object', '-w', '--stdin'], briefingJson);
-        briefingMdBlobSha = runGit(['hash-object', '-w', '--stdin'], briefingMarkdown);
-        treeFiles.set('briefing.json', briefingJsonBlobSha);
-        treeFiles.set('briefing.md', briefingMdBlobSha);
     }
 
     // 1b. 若快照包含双主播语音播报 (audioBroadcast)，将 MP3 二进制文件作为顶层 Blob 写入 ag-snapshot 树
@@ -402,8 +401,6 @@ function publishSnapshotToGitHub(snapshotPayload, options = {}) {
 
     const manifestUrl = baseRawUrl ? deriveSiblingFileUrl(baseRawUrl, 'manifest.json') : null;
     const newsUrl = baseRawUrl ? deriveSiblingFileUrl(baseRawUrl, 'news.json') : null;
-    const briefingJsonUrl = baseRawUrl ? deriveSiblingFileUrl(baseRawUrl, 'briefing.json') : null;
-    const briefingMdUrl = baseRawUrl ? deriveSiblingFileUrl(baseRawUrl, 'briefing.md') : null;
 
     return {
         success: true,
@@ -417,9 +414,8 @@ function publishSnapshotToGitHub(snapshotPayload, options = {}) {
         manifestBlobSha,
         newsBlobSha,
         pulseBlobSha,
+        marketBlobSha,
         audioBlobSha: audioBlobMetaSha,
-        briefingJsonBlobSha,
-        briefingMdBlobSha,
         treeSha,
         commitSha,
         pushed: !skipPush,
@@ -433,9 +429,7 @@ function publishSnapshotToGitHub(snapshotPayload, options = {}) {
         sizes: artifacts.sizes,
         rawUrl: manifestUrl,
         manifestUrl,
-        newsUrl,
-        briefingJsonUrl,
-        briefingMdUrl
+        newsUrl
     };
 }
 

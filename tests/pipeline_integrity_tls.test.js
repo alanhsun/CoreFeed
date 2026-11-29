@@ -146,9 +146,11 @@ const TRACKED_DATA_FILES = [
     'summary.json',
     'state.json',
     'social_pulse.json',
+    'market_brief.json',
     'audio_broadcast.json',
     path.join('audio', 'briefing-news.mp3'),
-    path.join('audio', 'briefing-pulse.mp3')
+    path.join('audio', 'briefing-pulse.mp3'),
+    path.join('audio', 'briefing-market.mp3')
 ];
 
 function createFakeMp3Buffer(tag = 'PHASE2_') {

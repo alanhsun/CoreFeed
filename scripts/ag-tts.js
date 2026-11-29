@@ -60,7 +60,8 @@ function parseTtsCliArgs(argv = process.argv.slice(2)) {
         baseUrl: '',
         apiKey: '',
         dataDir: config.storage?.dataDir || path.join(__dirname, '..', 'data'),
-        pulseFile: ''
+        pulseFile: '',
+        marketFile: ''
     };
 
     for (let i = 0; i < argv.length; i++) {
@@ -125,6 +126,10 @@ function parseTtsCliArgs(argv = process.argv.slice(2)) {
             opts.pulseFile = path.resolve(argv[++i]);
         } else if (arg.startsWith('--pulse-file=')) {
             opts.pulseFile = path.resolve(eqVal(arg));
+        } else if (arg === '--market-file' && argv[i + 1]) {
+            opts.marketFile = path.resolve(argv[++i]);
+        } else if (arg.startsWith('--market-file=')) {
+            opts.marketFile = path.resolve(eqVal(arg));
         }
     }
     return opts;
@@ -158,6 +163,9 @@ async function runTtsSynthesis(customOptions = {}) {
 
     if (opts.pulseFile) {
         pyArgs.push('--pulse-file', path.resolve(opts.pulseFile));
+    }
+    if (opts.marketFile) {
+        pyArgs.push('--market-file', path.resolve(opts.marketFile));
     }
     if (opts.baseUrl) {
         pyArgs.push('--base-url', String(opts.baseUrl));
@@ -222,7 +230,9 @@ async function runTtsSynthesis(customOptions = {}) {
         }
         const isLocalTarget = isLocalOrLanUrl(publishAudioUrl);
 
-        const targetTracks = opts.mode === 'both' ? ['news', 'pulse'] : [opts.mode];
+        const targetTracks = opts.mode === 'all'
+            ? ['news', 'pulse', 'market']
+            : (opts.mode === 'both' ? ['news', 'pulse'] : [opts.mode]);
         for (const tk of targetTracks) {
             const trackMeta = bundle.tracks?.[tk];
             const audioPath = audioSvc.getTrackAudioPath(tk);

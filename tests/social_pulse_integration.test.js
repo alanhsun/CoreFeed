@@ -25,6 +25,7 @@ const TRACKED_FILES = [
     'news.json',
     'summary.json',
     'social_pulse.json',
+    'market_brief.json',
     'audio_broadcast.json',
     'state.json',
     'settings.json',
@@ -277,11 +278,15 @@ describe('CoreFeed x Western Social Pulse Integration Suite', () => {
                 summary: '### 科技要闻\n全球半导体产能最新评估报告发布 [NEWS_1]。'
             }, null, 2), 'utf8');
 
-            // Reset social_pulse.json first so Step A has news only
+            // Reset social_pulse.json & market_brief.json first so Step A has news only
             if (fs.existsSync(config.storage.socialPulseFile)) {
                 fs.unlinkSync(config.storage.socialPulseFile);
             }
+            if (fs.existsSync(config.storage.marketBriefFile)) {
+                fs.unlinkSync(config.storage.marketBriefFile);
+            }
             stateManager.updateSocialPulse(null, false);
+            stateManager.updateMarketBrief(null, false);
 
             await runPublish({
                 candidates: path.join(tmpRoot, 'missing_cand.json'),
@@ -338,10 +343,8 @@ describe('CoreFeed x Western Social Pulse Integration Suite', () => {
             assert.ok(
                 treeFiles.includes('manifest.json') &&
                 treeFiles.includes('news.json') &&
-                treeFiles.includes('pulse.json') &&
-                treeFiles.includes('briefing.json') &&
-                treeFiles.includes('briefing.md'),
-                'ag-sync-pulse must preserve manifest.json, news.json, pulse.json, briefing.json and briefing.md in ag-snapshot tree'
+                treeFiles.includes('pulse.json'),
+                'ag-sync-pulse must preserve manifest.json, news.json and pulse.json in ag-snapshot tree'
             );
             assert.ok(!treeFiles.includes('latest.json'), 'Q1=B: ag-snapshot must NOT include latest.json');
 

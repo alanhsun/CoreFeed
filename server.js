@@ -32,6 +32,7 @@ const { renderSafeSummaryHtml } = require('./utils/editorial_formatter');
 const NewsService = require('./services/news_service');
 const NewsAgentService = require('./services/news_agent_service');
 const { SocialPulseService } = require('./services/social_pulse_service');
+const { MarketBriefService } = require('./services/market_brief_service');
 const { AudioBroadcastService } = require('./services/audio_broadcast_service');
 const ScheduleManager = require('./utils/schedule_manager');
 const { GitHubSyncManager } = require('./utils/github_sync');
@@ -129,6 +130,7 @@ const io = socketIo(server, {
 const publishJsonParser = express.json({ limit: '25mb' });
 app.use('/api/agent/publish', publishJsonParser);
 app.use('/api/agent/publish-pulse', publishJsonParser);
+app.use('/api/agent/publish-market', publishJsonParser);
 app.use('/api/agent/publish-audio', publishJsonParser);
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
@@ -177,9 +179,10 @@ app.use('/api', (req, res, next) => {
 const newsService = new NewsService(io, stateManager);
 const newsAgentService = new NewsAgentService(io, stateManager, newsService);
 const socialPulseService = new SocialPulseService(io, stateManager);
+const marketBriefService = new MarketBriefService(io, stateManager);
 const audioBroadcastService = new AudioBroadcastService(io, stateManager);
 const githubSyncManager = new GitHubSyncManager(
-    { newsService, newsAgentService, socialPulseService, audioBroadcastService },
+    { newsService, newsAgentService, socialPulseService, marketBriefService, audioBroadcastService },
     io,
     stateManager
 );
@@ -223,6 +226,15 @@ stateManager.on('socialPulse-changed', ({ value }) => {
     }
 });
 
+stateManager.on('marketBrief-changed', ({ value }) => {
+    if (value) {
+        io.emit('market-updated', {
+            success: true,
+            marketBrief: value
+        });
+    }
+});
+
 stateManager.on('audioBroadcast-changed', ({ value }) => {
     io.emit('audio-updated', {
         success: true,
@@ -238,6 +250,7 @@ const services = {
     newsService,
     newsAgentService,
     socialPulseService,
+    marketBriefService,
     audioBroadcastService,
     scheduleManager,
     githubSyncManager
@@ -292,11 +305,40 @@ function buildSsrSocialPulse(rawPulse) {
     };
 }
 
+function buildSsrMarketBrief(rawMarket) {
+    if (!rawMarket || !Array.isArray(rawMarket.issues) || rawMarket.issues.length === 0) {
+        return rawMarket || null;
+    }
+    const latestKey = rawMarket.latestKey || rawMarket.issues[0].key;
+    const slimIssues = rawMarket.issues.map((iss, idx) => {
+        const isLatest = iss.key === latestKey || (idx === 0 && !rawMarket.issues.some(x => x.key === latestKey));
+        if (isLatest) {
+            return iss;
+        }
+        return {
+            key: iss.key,
+            date: iss.date,
+            generated: iss.generated || '',
+            generated_at: iss.generated_at || null,
+            headline: iss.headline || '',
+            assetsOkCount: Number(iss.assetsOkCount) || (Array.isArray(iss.assets) ? iss.assets.filter(a => a.status === 'ok').length : 0),
+            assetsTotalCount: Number(iss.assetsTotalCount) || (Array.isArray(iss.assets) ? iss.assets.length : 0),
+            radar: iss.radar ? { score: iss.radar.score, label: iss.radar.label, tone: iss.radar.tone } : null,
+            _summaryOnly: true
+        };
+    });
+    return {
+        ...rawMarket,
+        issues: slimIssues
+    };
+}
+
 app.get('/', (req, res) => {
     const newsData = stateManager.get('newsData') || [];
     const allEnhanced = stateManager.get('allEnhancedNews') || newsData;
     const rawSummaryArticle = stateManager.get('summaryArticle') || null;
     const socialPulse = buildSsrSocialPulse(stateManager.get('socialPulse') || null);
+    const marketBrief = buildSsrMarketBrief(stateManager.get('marketBrief') || null);
     const audioBroadcast = stateManager.get('audioBroadcast') || null;
     const lastUpdated = stateManager.get('lastUpdated');
     const githubSyncStatus = githubSyncManager ? githubSyncManager.getStatus() : null;
@@ -337,6 +379,7 @@ app.get('/', (req, res) => {
         displayedNews: displayNews.length,
         summaryArticle,
         socialPulse,
+        marketBrief,
         audioBroadcast,
         lastUpdated,
         lastPublishedBy,
@@ -412,6 +455,20 @@ async function startServer() {
             ) {
                 try {
                     await socialPulseService.syncFromExternalWorkspace({ emit: false });
+                } catch (_) {}
+            }
+        }
+
+        if (!stateManager.get('marketBrief')) {
+            const localMarket = await marketBriefService.loadLocalBundle();
+            if (localMarket) {
+                stateManager.updateMarketBrief(localMarket, false);
+            } else if (
+                process.env.NODE_ENV !== 'test' &&
+                (process.env.MARKET_BRIEF_WORKSPACE || config.marketBrief?.workspaceDir)
+            ) {
+                try {
+                    await marketBriefService.syncFromExternalWorkspace({ emit: false });
                 } catch (_) {}
             }
         }

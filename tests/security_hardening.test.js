@@ -7,7 +7,7 @@
  *  3. /api/image-proxy 数组查询防崩溃、SSRF 全私网/IPv6/重定向跳拦截、SVG/MIME 伪装拒绝、安全头与字节上限缓存
  *  4. /api/news/more 纯只读不修改全局状态
  *  5. 原子 JSON 写入、损坏 JSON 降级读取、并发同步锁串行/合并、音频 SHA-256 mtime 缓存
- *  6. .dockerignore 对 Hermes SKILL.md 的放行契约与安全响应头
+ *  6. .dockerignore 打包卫生契约与安全响应头
  */
 process.env.NODE_ENV = 'test';
 
@@ -863,17 +863,10 @@ describe('CoreFeed v2.0 — Phase 1 Security & Stability Hardening Suite', () =>
         assert.equal(audioSvc.isLocalAudioFresh({ sha256: sha1 }, dummyMp3Path), false);
         assert.equal(audioSvc.isLocalAudioFresh({ sha256: computeBufferSha256(buf2) }, dummyMp3Path), true);
 
-        // 4f. .dockerignore allows Hermes SKILL.md and /api/ai/hermes-skill/SKILL.md returns 200
+        // 4f. .dockerignore excludes markdown docs and local TTS voice samples
         const dockerignore = fs.readFileSync(path.join(__dirname, '..', '.dockerignore'), 'utf8');
-        const mdIdx = dockerignore.indexOf('*.md');
-        const allowIdx = dockerignore.indexOf('!integrations/hermes-skill/corefeed-news/SKILL.md');
-        assert.ok(mdIdx >= 0 && allowIdx > mdIdx, '.dockerignore must re-include SKILL.md after *.md');
+        assert.ok(dockerignore.includes('*.md'), '.dockerignore should exclude markdown docs');
         assert.ok(dockerignore.includes('config/voices'), '.dockerignore should exclude TTS voice samples');
-
-        const skillRes = await fetch(`${baseUrl}/api/ai/hermes-skill/SKILL.md`);
-        assert.equal(skillRes.status, 200);
-        const skillText = await skillRes.text();
-        assert.ok(skillText.includes('corefeed-news'));
     });
 
     it('5. Async gzip compression weak ETag, API version parity, audio Cache-Control, errorHandler/rateLimiter bounds & circular-safe logger', async () => {

@@ -27,15 +27,19 @@
     "ag:publish": "node scripts/ag-publish.js",
     "ag:pulse": "node scripts/ag-sync-pulse.js",
     "ag:pulse:github": "node scripts/ag-sync-pulse.js --github",
+    "ag:market": "node scripts/ag-sync-market.js",
+    "ag:market:github": "node scripts/ag-sync-market.js --github",
     "ag:tts": "node scripts/ag-tts.js --mode=news",
     "ag:tts:news": "node scripts/ag-tts.js --mode=news",
     "ag:tts:pulse": "node scripts/ag-tts.js --mode=pulse",
+    "ag:tts:market": "node scripts/ag-tts.js --mode=market",
     "ag:tts:both": "node scripts/ag-tts.js --mode=both",
+    "ag:tts:all": "node scripts/ag-tts.js --mode=all",
     "lint": "eslint . --max-warnings=0",
     "check:security": "npm audit --omit=dev --audit-level=moderate",
     "check:ci": "npm run lint && npm run check:security && npm test",
-    "test": "node --test --test-concurrency=1 tests/ag_pipeline.test.js tests/social_pulse_integration.test.js tests/audio_broadcast_integration.test.js tests/ai_briefing_hermes.test.js tests/deploy_router.test.js tests/security_hardening.test.js tests/pipeline_integrity_tls.test.js tests/snapshot_slim_incremental.test.js tests/engineering_phase4.test.js",
-    "test:core": "node --test --test-concurrency=1 tests/ag_pipeline.test.js tests/social_pulse_integration.test.js tests/audio_broadcast_integration.test.js"
+    "test": "node --test --test-concurrency=1 tests/ag_pipeline.test.js tests/social_pulse_integration.test.js tests/market_brief_integration.test.js tests/audio_broadcast_integration.test.js tests/deploy_router.test.js tests/security_hardening.test.js tests/pipeline_integrity_tls.test.js tests/snapshot_slim_incremental.test.js tests/engineering_phase4.test.js",
+    "test:core": "node --test --test-concurrency=1 tests/ag_pipeline.test.js tests/social_pulse_integration.test.js tests/market_brief_integration.test.js tests/audio_broadcast_integration.test.js"
   },
   "dependencies": {
     "axios": "^1.6.0",

@@ -18,6 +18,7 @@ import { ModalFocusController } from './modules/modal_a11y.js';
 import { heroCarouselMethods } from './modules/hero_carousel.js';
 import { readerModalMethods } from './modules/reader_modal.js';
 import { socialPulseMethods } from './modules/social_pulse.js';
+import { marketBriefMethods } from './modules/market_brief.js';
 import { audioPlayerMethods } from './modules/audio_player.js';
 
 export class CoreFeedApp {
@@ -32,8 +33,9 @@ export class CoreFeedApp {
         this.clientId = init.clientId || init.githubSync?.clientId || '';
         this.summaryArticle = init.summaryArticle || null;
         this.socialPulse = init.socialPulse || null;
+        this.marketBrief = init.marketBrief || null;
         this.audioBroadcast = init.audioBroadcast || null;
-        this.activeAudioTrack = init.audioBroadcast?.defaultTrack || (init.audioBroadcast?.tracks?.news ? 'news' : 'pulse');
+        this.activeAudioTrack = init.audioBroadcast?.defaultTrack || (init.audioBroadcast?.tracks?.news ? 'news' : (init.audioBroadcast?.tracks?.pulse ? 'pulse' : 'market'));
         this.playbackSpeeds = [1.0, 1.25, 1.5, 0.9];
         const savedSpeed = parseFloat(this._safeStorageGet('corefeed_audio_speed') || '1.0');
         this.playbackSpeed = this.playbackSpeeds.includes(savedSpeed) ? savedSpeed : 1.0;
@@ -44,6 +46,9 @@ export class CoreFeedApp {
         this.selectedPulseLang = '全部';
         this.selectedPulsePlatform = '全部';
         this.selectedPulseCategory = '全部';
+        this.selectedMarketKey = init.marketBrief?.latestKey || (init.marketBrief?.issues?.[0]?.key || '');
+        this.selectedMarketGroup = 'all';
+        this.selectedMarketSubtab = 'cyb';
         this.collectionPhase = 'idle';
         this.isSyncingGithub = false;
 
@@ -55,6 +60,7 @@ export class CoreFeedApp {
         this.readerFontSize = this._safeStorageGet('corefeed_reader_size') === 'large' ? 'large' : 'standard';
         this.feedSearchDebounceTimer = null;
         this.pulseSearchDebounceTimer = null;
+        this.marketSearchDebounceTimer = null;
 
         // 轮播与弹窗无障碍状态
         this.heroSlideIndex = 0;
@@ -74,6 +80,7 @@ export class CoreFeedApp {
         this.renderFilters();
         this.hydrateOrRenderNewsGrid();
         this.renderSocialPulse();
+        this.renderMarketBrief();
         this.renderBroadcastPlayer({ preservePlayback: true });
         this.renderStatusBar();
         this.initInitialTabFromUrl();
@@ -286,6 +293,9 @@ export class CoreFeedApp {
                     case 'clear-pulse-search':
                         this.clearPulseSearch();
                         return;
+                    case 'clear-market-search':
+                        this.clearMarketSearch();
+                        return;
                     case 'prev-hero-slide':
                         this.prevHeroSlide();
                         return;
@@ -353,6 +363,16 @@ export class CoreFeedApp {
                 this.setPulseCategoryFilter(pulseCatBtn.dataset.pulseCategory || '全部');
                 return;
             }
+            const mktGroupBtn = target.closest('[data-market-group]');
+            if (mktGroupBtn) {
+                this.setMarketGroupFilter(mktGroupBtn.dataset.marketGroup || 'all');
+                return;
+            }
+            const mktSubtabBtn = target.closest('[data-market-subtab]');
+            if (mktSubtabBtn) {
+                this.setMarketSubtab(mktSubtabBtn.dataset.marketSubtab || 'cyb');
+                return;
+            }
             const cardTrigger = target.closest('.card-body-trigger[data-card-url]');
             if (cardTrigger) {
                 this.handleCardBodyClick(event, cardTrigger.dataset.cardUrl || '', true);
@@ -412,6 +432,13 @@ export class CoreFeedApp {
             });
         }
 
+        const marketIssueSelect = document.getElementById('marketIssueSelect');
+        if (marketIssueSelect) {
+            marketIssueSelect.addEventListener('change', (event) => {
+                this.selectMarketIssue(event.target.value);
+            });
+        }
+
         this.bindDebouncedSearchInput(
             document.getElementById('localFilterInput'),
             'btnClearSearch',
@@ -427,6 +454,39 @@ export class CoreFeedApp {
             'pulseSearchDebounceTimer',
             180
         );
+
+        this.bindDebouncedSearchInput(
+            document.getElementById('marketSearchInput'),
+            'btnClearMarketSearch',
+            () => this.applyMarketFilters(),
+            'marketSearchDebounceTimer',
+            180
+        );
+
+        // Fallback keyboard navigation for dynamically rendered A-share sub-tablist when focusgroup is absent
+        document.addEventListener('keydown', (e) => {
+            if (typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'focusGroup')) return;
+            if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) return;
+            const subTablist = e.target && typeof e.target.closest === 'function'
+                ? e.target.closest('.mkt-subtabs-bar[role="tablist"]')
+                : null;
+            if (!subTablist) return;
+            const tabs = Array.from(subTablist.querySelectorAll('[role="tab"]'));
+            if (tabs.length === 0) return;
+            const curIdx = Math.max(0, tabs.indexOf(document.activeElement));
+            let nextIdx = curIdx;
+            if (e.key === 'ArrowRight') nextIdx = (curIdx + 1) % tabs.length;
+            else if (e.key === 'ArrowLeft') nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+            else if (e.key === 'Home') nextIdx = 0;
+            else if (e.key === 'End') nextIdx = tabs.length - 1;
+            e.preventDefault();
+            const targetBtn = tabs[nextIdx];
+            if (targetBtn && targetBtn.dataset.marketSubtab) {
+                this.setMarketSubtab(targetBtn.dataset.marketSubtab);
+                const freshBtn = document.getElementById(`mktSubTab-${targetBtn.dataset.marketSubtab}`);
+                if (freshBtn) freshBtn.focus();
+            }
+        });
     }
 
     toast(message, type = 'info') {
@@ -517,11 +577,24 @@ export class CoreFeedApp {
             }
         });
 
+        this.socket.on('market-updated', (payload) => {
+            if (payload && payload.marketBrief) {
+                this.marketBrief = payload.marketBrief;
+                if (!this.selectedMarketKey || !(this.marketBrief.issues || []).some(it => it.key === this.selectedMarketKey)) {
+                    this.selectedMarketKey = this.marketBrief.latestKey || (this.marketBrief.issues?.[0]?.key || '');
+                }
+                this.renderMarketBrief();
+            } else {
+                this.fetchLatestMarket();
+            }
+        });
+
         this.socket.on('audio-updated', (payload) => {
             if (payload && Object.prototype.hasOwnProperty.call(payload, 'audioBroadcast')) {
                 this.audioBroadcast = payload.audioBroadcast || null;
                 this.renderBroadcastPlayer({ preservePlayback: true });
                 this.renderSocialPulse();
+                this.renderMarketBrief();
             } else {
                 this.fetchLatestAudio();
             }
@@ -538,6 +611,7 @@ export class CoreFeedApp {
             this.fetchLatestNews();
             this.fetchLatestSummary();
             this.fetchLatestPulse();
+            this.fetchLatestMarket();
             this.fetchLatestAudio();
             this.fetchStatus();
         });
@@ -595,6 +669,44 @@ export class CoreFeedApp {
                 observer.observe(last);
             }
         }
+
+        if (typeof window !== 'undefined') {
+            let resizeTimer = null;
+            window.addEventListener('resize', () => {
+                if (resizeTimer) clearTimeout(resizeTimer);
+                resizeTimer = setTimeout(() => {
+                    resizeTimer = null;
+                    this.scrollActiveTabIntoView();
+                }, 120);
+            });
+        }
+    }
+
+    scrollActiveTabIntoView() {
+        const activeBtn = document.getElementById(`tabBtn-${this.activeTab}`);
+        if (!activeBtn) return;
+        const doScroll = () => {
+            if (typeof activeBtn.scrollIntoView === 'function') {
+                try {
+                    activeBtn.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' });
+                } catch (_) {
+                    activeBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+                }
+            }
+            const list = activeBtn.closest('.kami-tabs-list');
+            if (list && list.scrollWidth > list.clientWidth) {
+                const btnRight = activeBtn.offsetLeft + activeBtn.offsetWidth;
+                if (btnRight > list.scrollLeft + list.clientWidth) {
+                    list.scrollLeft = Math.max(0, btnRight - list.clientWidth + 12);
+                } else if (activeBtn.offsetLeft < list.scrollLeft) {
+                    list.scrollLeft = Math.max(0, activeBtn.offsetLeft - 12);
+                }
+            }
+        };
+        doScroll();
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+            window.requestAnimationFrame(doScroll);
+        }
     }
 
     initInitialTabFromUrl() {
@@ -604,7 +716,7 @@ export class CoreFeedApp {
                 const params = new URLSearchParams(window.location.search || '');
                 const queryTab = (params.get('tab') || '').trim().toLowerCase();
                 const target = queryTab || hash;
-                if (['feed', 'summary', 'pulse'].includes(target)) {
+                if (['feed', 'summary', 'pulse', 'market'].includes(target)) {
                     this.switchTab(target, { skipUrlSync: true });
                 }
             } catch (_) {}
@@ -615,9 +727,9 @@ export class CoreFeedApp {
 
     // ==================== 3. 选项卡与多维筛选 ====================
     switchTab(tabName, opts = {}) {
-        const normalized = tabName === 'news' ? 'feed' : (['feed', 'summary', 'pulse'].includes(tabName) ? tabName : 'feed');
+        const normalized = tabName === 'news' ? 'feed' : (['feed', 'summary', 'pulse', 'market'].includes(tabName) ? tabName : 'feed');
         this.activeTab = normalized;
-        const tabs = ['feed', 'summary', 'pulse'];
+        const tabs = ['feed', 'summary', 'pulse', 'market'];
         tabs.forEach(t => {
             const btn = document.getElementById(`tabBtn-${t}`);
             const panel = document.getElementById(`tabPanel-${t}`);
@@ -626,13 +738,6 @@ export class CoreFeedApp {
                 btn.classList.toggle('active', isSelected);
                 btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
                 btn.toggleAttribute('focusgroupstart', isSelected);
-                if (isSelected && typeof btn.scrollIntoView === 'function') {
-                    try {
-                        btn.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' });
-                    } catch (_) {
-                        btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-                    }
-                }
             }
             if (panel) {
                 if (isSelected) {
@@ -643,6 +748,7 @@ export class CoreFeedApp {
                 }
             }
         });
+        this.scrollActiveTabIntoView();
 
         const searchWrapper = document.getElementById('feedSearchWrapper');
         if (searchWrapper) {
@@ -652,11 +758,16 @@ export class CoreFeedApp {
         if (pulseToolbar) {
             pulseToolbar.classList.toggle('hidden', normalized !== 'pulse');
         }
+        const marketToolbar = document.getElementById('marketToolbarWrapper');
+        if (marketToolbar) {
+            marketToolbar.classList.toggle('hidden', normalized !== 'market');
+        }
 
         const tabTitles = {
             feed: '聚核 CoreFeed · 全球要闻深度聚合',
             summary: '今日综述 · 聚核 CoreFeed',
-            pulse: '欧美社媒热议 · 聚核 CoreFeed'
+            pulse: '欧美社媒热议 · 聚核 CoreFeed',
+            market: '全球金融交易市场概况 · 聚核 CoreFeed'
         };
         if (typeof document !== 'undefined' && tabTitles[normalized]) {
             document.title = tabTitles[normalized];
@@ -1117,6 +1228,7 @@ export class CoreFeedApp {
                 this.fetchLatestNews(),
                 this.fetchLatestSummary(),
                 this.fetchLatestPulse(),
+                this.fetchLatestMarket(),
                 this.fetchLatestAudio(),
                 this.fetchStatus()
             ]);
@@ -1301,6 +1413,7 @@ Object.assign(
     heroCarouselMethods,
     readerModalMethods,
     socialPulseMethods,
+    marketBriefMethods,
     audioPlayerMethods
 );
 

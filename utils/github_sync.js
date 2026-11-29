@@ -4,8 +4,8 @@
  * 架构设计（采编客户端无需直连自托管内网服务端，自托管节点无需公网 IP 或 API Key）：
  *   1. 发布端 (`publishSnapshotToGitHub`)：
  *      使用 Git 底层 Plumbing 命令 (`hash-object` -> `mktree` -> `commit-tree` -> `push --force-with-lease`)
- *      将精编完成的 Schema v3.0 分域数据包（`manifest.json`、`news.json`、可选 `pulse.json` / `audio.json`、
- *      伴生 AI 简报 `briefing.json` / `briefing.md` 与双主播音频 `briefing-*.mp3`）作为单提交孤儿分支
+ *      将精编完成的 Schema v3.0 分域数据包（`manifest.json`、`news.json`、可选 `pulse.json` / `market.json` / `audio.json`
+ *      与双主播音频 `briefing-*.mp3`）作为单提交孤儿分支
  *      推送至 `ag-snapshot` 分支（彻底移除重复冗余的 `latest.json`），全程不触碰 `HEAD` 或 `main` 工作区。
  *   2. 服务端增量同步端 (`GitHubSyncManager` & `applyDomainUpdatesToRouter`)：
  *      优先携带持久化 ETag (`data/sync_state.json`) 拉取 ~600B 的 `manifest.json`：
@@ -29,6 +29,7 @@ const {
     createSummaryArticleObject
 } = require('./editorial_formatter');
 const { normalizeSocialPulseBundle } = require('../services/social_pulse_service');
+const { normalizeMarketBriefBundle } = require('../services/market_brief_service');
 const {
     AudioBroadcastService,
     normalizeAudioBroadcastBundle
@@ -315,6 +316,36 @@ async function applyPulseDomain(pulseInput, { updatedAt, stateManager, io } = {}
 }
 
 /**
+ * 应用全球金融交易市场概况域至软路由内存与磁盘（单次 market-updated 广播）
+ */
+async function applyMarketDomain(marketInput, { updatedAt, stateManager, io } = {}) {
+    if (!marketInput || typeof marketInput !== 'object') return null;
+    const appliedMarket = normalizeMarketBriefBundle(marketInput, {
+        updatedAt: updatedAt || marketInput.updatedAt
+    });
+    if (!appliedMarket || !Array.isArray(appliedMarket.issues) || appliedMarket.issues.length === 0) {
+        return null;
+    }
+    if (stateManager) {
+        if (typeof stateManager.updateMarketBrief === 'function') {
+            stateManager.updateMarketBrief(appliedMarket);
+        } else {
+            stateManager.set('marketBrief', appliedMarket);
+        }
+    }
+    if (config.storage?.marketBriefFile) {
+        await writeJsonFile(config.storage.marketBriefFile, appliedMarket);
+    }
+    if (io && !hasStateListener(stateManager, 'marketBrief-changed')) {
+        io.emit('market-updated', {
+            success: true,
+            marketBrief: appliedMarket
+        });
+    }
+    return appliedMarket;
+}
+
+/**
  * 应用双主播语音播报域至软路由内存、磁盘与本地 MP3 缓存（支持音频移除清理与单次 audio-updated 广播）
  */
 async function applyAudioDomain(
@@ -402,12 +433,13 @@ async function applyAudioDomain(
 }
 
 /**
- * 分域增量应用器：仅落盘、更新状态并广播本次真正发生变化的域 (`news` / `pulse` / `audio`)
+ * 分域增量应用器：仅落盘、更新状态并广播本次真正发生变化的域 (`news` / `pulse` / `market` / `audio`)
  */
 async function applyDomainUpdatesToRouter({
     manifest = null,
     newsDomain = null,
     pulseDomain = null,
+    marketDomain = null,
     audioDomain = null,
     audioRemoved = false,
     stateManager,
@@ -423,6 +455,7 @@ async function applyDomainUpdatesToRouter({
     const updatedDomains = [];
     let newsResult = null;
     let appliedPulse = null;
+    let appliedMarket = null;
     let appliedAudio = null;
     let audioSyncFn = null;
 
@@ -444,6 +477,17 @@ async function applyDomainUpdatesToRouter({
         });
         if (appliedPulse) {
             updatedDomains.push('pulse');
+        }
+    }
+
+    if (marketDomain) {
+        appliedMarket = await applyMarketDomain(marketDomain, {
+            updatedAt: manifest?.domains?.market?.updatedAt || marketDomain.updatedAt,
+            stateManager,
+            io
+        });
+        if (appliedMarket) {
+            updatedDomains.push('market');
         }
     }
 
@@ -477,6 +521,7 @@ async function applyDomainUpdatesToRouter({
     const currentPoolCount = newsResult?.totalPoolCount ?? (stateManager?.get('allEnhancedNews')?.length || currentNewsCount);
     const currentHasSummary = newsResult ? newsResult.hasSummary : Boolean(stateManager?.get('summaryArticle'));
     const currentPulse = appliedPulse || stateManager?.get('socialPulse') || null;
+    const currentMarket = appliedMarket || stateManager?.get('marketBrief') || null;
     const currentAudio = audioRemoved ? null : (appliedAudio || stateManager?.get('audioBroadcast') || null);
     const publishedAt = newsResult?.publishedAt || manifest?.publishedAt || stateManager?.get('lastSnapshotPublishedAt') || new Date().toISOString();
     const publishedBy = newsResult?.publishedBy || manifest?.publishedBy || stateManager?.get('lastPublishedBy') || null;
@@ -489,6 +534,9 @@ async function applyDomainUpdatesToRouter({
         }
         if (updatedDomains.includes('pulse') && currentPulse?.issueCount) {
             parts.push(`欧美社媒热议 (${currentPulse.issueCount} 期)`);
+        }
+        if (updatedDomains.includes('market') && currentMarket?.issueCount) {
+            parts.push(`全球金融市场概况 (${currentMarket.issueCount} 期)`);
         }
         if (updatedDomains.includes('audio')) {
             parts.push(currentAudio?.trackCount ? `双主播语音播报 (${currentAudio.trackCount} 轨)` : '已清理过期音频');
@@ -509,6 +557,8 @@ async function applyDomainUpdatesToRouter({
         hasSummary: currentHasSummary,
         hasSocialPulse: Boolean(currentPulse?.issueCount),
         socialPulseCount: currentPulse?.issueCount || 0,
+        hasMarketBrief: Boolean(currentMarket?.issueCount),
+        marketBriefCount: currentMarket?.issueCount || 0,
         hasAudioBroadcast: Boolean(currentAudio?.trackCount),
         audioTrackCount: currentAudio?.trackCount || 0,
         publishedAt,
@@ -550,6 +600,14 @@ async function applySnapshotToRouter(
         })
         : null;
 
+    const appliedMarket = snapshot.marketBrief
+        ? await applyMarketDomain(snapshot.marketBrief, {
+            updatedAt: snapshot.marketBriefUpdatedAt || snapshot.marketBrief.updatedAt || newsResult.publishedAt,
+            stateManager,
+            io
+        })
+        : null;
+
     const audioRes = snapshot.audioBroadcast
         ? await applyAudioDomain(snapshot.audioBroadcast, {
             updatedAt: snapshot.audioBroadcastUpdatedAt || snapshot.audioBroadcast.updatedAt || newsResult.publishedAt,
@@ -572,11 +630,12 @@ async function applySnapshotToRouter(
 
     if (newsAgentService && typeof newsAgentService.emitAgentEvent === 'function') {
         const pulseNote = appliedPulse?.issueCount ? ` + 欧美社媒热议 (${appliedPulse.issueCount} 期)` : '';
+        const marketNote = appliedMarket?.issueCount ? ` + 全球金融市场概况 (${appliedMarket.issueCount} 期)` : '';
         const audioNote = audioRes.bundle?.trackCount ? ` + 双主播语音播报 (${audioRes.bundle.trackCount} 轨)` : '';
         newsAgentService.emitAgentEvent(
             sourceLabel,
             'completed',
-            `已同步发布 ${newsResult.displayedCount} 条精选新闻${newsResult.hasSummary ? '及今日全球要闻深度综述' : ''}${pulseNote}${audioNote}`,
+            `已同步发布 ${newsResult.displayedCount} 条精选新闻${newsResult.hasSummary ? '及今日全球要闻深度综述' : ''}${pulseNote}${marketNote}${audioNote}`,
             { progress: 100, current: newsResult.displayedCount, total: newsResult.totalPoolCount }
         );
     }
@@ -588,6 +647,8 @@ async function applySnapshotToRouter(
         hasSummary: newsResult.hasSummary,
         hasSocialPulse: Boolean(appliedPulse?.issueCount),
         socialPulseCount: appliedPulse?.issueCount || 0,
+        hasMarketBrief: Boolean(appliedMarket?.issueCount),
+        marketBriefCount: appliedMarket?.issueCount || 0,
         hasAudioBroadcast: Boolean(audioRes.bundle?.trackCount),
         audioTrackCount: audioRes.bundle?.trackCount || 0,
         publishedAt: newsResult.publishedAt,
@@ -953,9 +1014,10 @@ class GitHubSyncManager {
             const manifest = res.data;
             const remoteNewsMeta = manifest.domains.news;
             const remotePulseMeta = manifest.domains.pulse || null;
+            const remoteMarketMeta = manifest.domains.market || null;
             const remoteAudioMeta = manifest.domains.audio || null;
 
-            const [newsRes, pulseRes, audioRes] = await Promise.all([
+            const [newsRes, pulseRes, marketRes, audioRes] = await Promise.all([
                 this.fetchRemoteFile(deriveSiblingFileUrl(targetUrl, remoteNewsMeta.file), {
                     expectedSha256: remoteNewsMeta.sha256 || undefined,
                     useEtag: false,
@@ -974,6 +1036,19 @@ class GitHubSyncManager {
                         validatePayload: (p) => Array.isArray(p.issues) && p.issues.length > 0
                     }).catch((err) => {
                         logger.warn('GITHUB-SYNC', `fetchRemoteSnapshot 拉取可选域 pulse.json 失败，已降级保留 news: ${err.message}`);
+                        return null;
+                    })
+                    : Promise.resolve(null),
+                remoteMarketMeta?.file
+                    ? this.fetchRemoteFile(deriveSiblingFileUrl(targetUrl, remoteMarketMeta.file), {
+                        expectedSha256: remoteMarketMeta.sha256 || undefined,
+                        useEtag: false,
+                        allowLocal: options.allowLocal,
+                        dnsLookup: options.dnsLookup,
+                        httpGet: options.httpGet,
+                        validatePayload: (p) => Array.isArray(p.issues) && p.issues.length > 0
+                    }).catch((err) => {
+                        logger.warn('GITHUB-SYNC', `fetchRemoteSnapshot 拉取可选域 market.json 失败，已降级保留 news: ${err.message}`);
                         return null;
                     })
                     : Promise.resolve(null),
@@ -996,6 +1071,7 @@ class GitHubSyncManager {
                 manifest,
                 newsDomain: newsRes?.data || null,
                 pulseDomain: pulseRes?.data || null,
+                marketDomain: marketRes?.data || null,
                 audioDomain: audioRes?.data || null
             });
             if (!combined) {
@@ -1119,10 +1195,12 @@ class GitHubSyncManager {
                     const manifest = manifestRes.data;
                     const remoteNewsMeta = manifest.domains.news;
                     const remotePulseMeta = manifest.domains.pulse || null;
+                    const remoteMarketMeta = manifest.domains.market || null;
                     const remoteAudioMeta = manifest.domains.audio || null;
                     const localDomains = bucket.domains || {};
 
                     const localHasPulse = Boolean(this.stateManager?.get('socialPulse')?.issues?.length);
+                    const localHasMarket = Boolean(this.stateManager?.get('marketBrief')?.issues?.length);
                     const localHasAudio = Boolean(this.stateManager?.get('audioBroadcast')?.trackCount);
 
                     const needNews = Boolean(
@@ -1137,6 +1215,12 @@ class GitHubSyncManager {
                         remotePulseMeta.sha256 &&
                         (force || !localHasPulse || !localDomains.pulse?.sha256 || localDomains.pulse.sha256 !== remotePulseMeta.sha256)
                     );
+                    const needMarket = Boolean(
+                        remoteMarketMeta &&
+                        remoteMarketMeta.file &&
+                        remoteMarketMeta.sha256 &&
+                        (force || !localHasMarket || !localDomains.market?.sha256 || localDomains.market.sha256 !== remoteMarketMeta.sha256)
+                    );
                     const audioRemoved = Boolean(!remoteAudioMeta && localHasAudio);
                     const needAudio = Boolean(
                         remoteAudioMeta &&
@@ -1145,7 +1229,7 @@ class GitHubSyncManager {
                         (force || !localHasAudio || !localDomains.audio?.sha256 || localDomains.audio.sha256 !== remoteAudioMeta.sha256)
                     );
 
-                    if (!needNews && !needPulse && !needAudio && !audioRemoved) {
+                    if (!needNews && !needPulse && !needMarket && !needAudio && !audioRemoved) {
                         if (manifestRes.etag && manifestRes.etag !== bucket.manifestEtag) {
                             bucket.manifestEtag = manifestRes.etag;
                             this._persistedState.sources[bucketKey] = bucket;
@@ -1180,7 +1264,7 @@ class GitHubSyncManager {
                     }
 
                     // 仅并行拉取 SHA-256 发生变化的域，并严格校验完整性
-                    const [newsRes, pulseRes, audioRes] = await Promise.all([
+                    const [newsRes, pulseRes, marketRes, audioRes] = await Promise.all([
                         needNews
                             ? this.fetchRemoteFile(deriveSiblingFileUrl(targetUrl, remoteNewsMeta.file), {
                                 expectedSha256: remoteNewsMeta.sha256,
@@ -1191,6 +1275,13 @@ class GitHubSyncManager {
                         needPulse
                             ? this.fetchRemoteFile(deriveSiblingFileUrl(targetUrl, remotePulseMeta.file), {
                                 expectedSha256: remotePulseMeta.sha256,
+                                useEtag: false,
+                                validatePayload: (p) => Array.isArray(p.issues) && p.issues.length > 0
+                            })
+                            : Promise.resolve(null),
+                        needMarket
+                            ? this.fetchRemoteFile(deriveSiblingFileUrl(targetUrl, remoteMarketMeta.file), {
+                                expectedSha256: remoteMarketMeta.sha256,
                                 useEtag: false,
                                 validatePayload: (p) => Array.isArray(p.issues) && p.issues.length > 0
                             })
@@ -1208,6 +1299,7 @@ class GitHubSyncManager {
                         manifest,
                         newsDomain: newsRes?.data || null,
                         pulseDomain: pulseRes?.data || null,
+                        marketDomain: marketRes?.data || null,
                         audioDomain: audioRes?.data || null,
                         audioRemoved,
                         stateManager: this.stateManager,
@@ -1237,6 +1329,13 @@ class GitHubSyncManager {
                                     sha256: remotePulseMeta.sha256,
                                     latestKey: remotePulseMeta.latestKey || null,
                                     updatedAt: remotePulseMeta.updatedAt || null
+                                }
+                                : null,
+                            market: remoteMarketMeta
+                                ? {
+                                    sha256: remoteMarketMeta.sha256,
+                                    latestKey: remoteMarketMeta.latestKey || null,
+                                    updatedAt: remoteMarketMeta.updatedAt || null
                                 }
                                 : null,
                             audio: remoteAudioMeta
@@ -1337,6 +1436,17 @@ class GitHubSyncManager {
                     (!localPulseUpdatedAt || (remotePulseUpdatedAt && remotePulseUpdatedAt !== localPulseUpdatedAt))
                 );
 
+                const remoteMarketUpdatedAt = data.marketBriefUpdatedAt || data.marketBrief?.updatedAt || null;
+                const localMarketUpdatedAt = this.stateManager
+                    ? (this.stateManager.get('lastMarketBriefUpdatedAt') || this.stateManager.get('marketBrief')?.updatedAt || null)
+                    : null;
+                const hasNewerMarket = Boolean(
+                    data.marketBrief &&
+                    Array.isArray(data.marketBrief.issues) &&
+                    data.marketBrief.issues.length > 0 &&
+                    (!localMarketUpdatedAt || (remoteMarketUpdatedAt && remoteMarketUpdatedAt !== localMarketUpdatedAt))
+                );
+
                 const remoteAudioUpdatedAt = data.audioBroadcastUpdatedAt || data.audioBroadcast?.updatedAt || null;
                 const localAudioUpdatedAt = this.stateManager
                     ? (this.stateManager.get('lastAudioBroadcastUpdatedAt') || this.stateManager.get('audioBroadcast')?.updatedAt || null)
@@ -1351,6 +1461,7 @@ class GitHubSyncManager {
                 const isSameRemoteSnapshot =
                     localStateIntact &&
                     !hasNewerPulse &&
+                    !hasNewerMarket &&
                     !hasNewerAudio &&
                     (notModified ||
                         (remoteMs > 0 &&

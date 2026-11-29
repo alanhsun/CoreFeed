@@ -249,10 +249,10 @@ describe('CoreFeed v3.0 — Phase 4 Engineering, Decoupling & Reliability Tests'
             '-c',
             `
 import importlib.util, json
-spec = importlib.util.spec_from_file_location("corefeed_cli", "integrations/hermes-skill/corefeed-news/scripts/corefeed_cli.py")
+spec = importlib.util.spec_from_file_location("ag_generate_tts", "scripts/ag-generate-tts.py")
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-print(json.dumps({"snapshot_base": mod.DEFAULT_GITHUB_SNAPSHOT_BASE}))
+print(json.dumps({"snapshot_base": mod._resolve_snapshot_raw_base()}))
             `
         ], { cwd: ROOT_DIR, env: forkEnv });
         const pyForkParsed = JSON.parse(pyForkOut.trim());

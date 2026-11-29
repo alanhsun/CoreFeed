@@ -109,13 +109,21 @@
                     ? (ssrPulseIssues.find(function(it) { return it.key === ssrPulse.latestKey; }) || ssrPulseIssues[0])
                     : null;
 
+                const ssrMarket = (typeof marketBrief !== 'undefined' && marketBrief && Array.isArray(marketBrief.issues))
+                    ? marketBrief
+                    : null;
+                const ssrMarketIssues = ssrMarket ? ssrMarket.issues : [];
+                const ssrActiveMarket = ssrMarketIssues.length > 0
+                    ? (ssrMarketIssues.find(function(it) { return it.key === ssrMarket.latestKey; }) || ssrMarketIssues[0])
+                    : null;
+
                 const ssrAudioBundle = (typeof audioBroadcast !== 'undefined' && audioBroadcast && audioBroadcast.tracks)
                     ? audioBroadcast
                     : null;
                 const ssrAudioTracks = ssrAudioBundle ? ssrAudioBundle.tracks : {};
                 const ssrDefaultTrackKey = (ssrAudioBundle && ssrAudioTracks[ssrAudioBundle.defaultTrack])
                     ? ssrAudioBundle.defaultTrack
-                    : (ssrAudioTracks.news ? 'news' : (ssrAudioTracks.pulse ? 'pulse' : 'news'));
+                    : (ssrAudioTracks.news ? 'news' : (ssrAudioTracks.pulse ? 'pulse' : (ssrAudioTracks.market ? 'market' : 'news')));
                 const ssrActiveAudioTrack = ssrAudioTracks[ssrDefaultTrackKey] || null;
 
                 function formatAudioClockSSR(secInput) {
@@ -158,6 +166,16 @@
                                 class="broadcast-track-pill <%= ssrAudioTracks.pulse ? '' : 'hidden' %>">
                             <span>欧美社媒早班车</span>
                             <span id="trackDur-pulse" class="tabular-nums broadcast-track-dur"><%= ssrAudioTracks.pulse ? formatAudioClockSSR(ssrAudioTracks.pulse.durationSec) : '' %></span>
+                        </button>
+                        <button id="btnTrack-market"
+                                type="button"
+                                data-action="select-track"
+                                data-track="market"
+                                aria-pressed="<%= ssrDefaultTrackKey === 'market' ? 'true' : 'false' %>"
+                                <%= ssrAudioTracks.market ? '' : 'aria-disabled="true"' %>
+                                class="broadcast-track-pill <%= ssrAudioTracks.market ? '' : 'hidden' %>">
+                            <span>全球市场速览</span>
+                            <span id="trackDur-market" class="tabular-nums broadcast-track-dur"><%= ssrAudioTracks.market ? formatAudioClockSSR(ssrAudioTracks.market.durationSec) : '' %></span>
                         </button>
                     </div>
                 </div>
@@ -308,6 +326,9 @@
                     <button id="tabBtn-pulse" type="button" role="tab" aria-selected="false" data-action="switch-tab" data-tab="pulse" class="tab-btn">
                         <i class="fa-regular fa-comments mr-1.5" aria-hidden="true"></i><span id="tabPulse">欧美社媒</span><% if (ssrActivePulse) { const activePulseClusterCount = Array.isArray(ssrActivePulse.clusters) ? ssrActivePulse.clusters.length : (Number(ssrActivePulse.clusterCount) || 0); %><span id="tabPulseCount" class="tab-count-pill tabular-nums"><%= activePulseClusterCount %></span><% } else { %><span id="tabPulseCount" class="tab-count-pill tabular-nums hidden"></span><% } %>
                     </button>
+                    <button id="tabBtn-market" type="button" role="tab" aria-selected="false" data-action="switch-tab" data-tab="market" class="tab-btn">
+                        <i class="fa-solid fa-chart-line mr-1.5" aria-hidden="true"></i><span id="tabMarket">全球金融市场</span><% if (ssrActiveMarket && ssrActiveMarket.radar) { const mktScoreNum = Number(ssrActiveMarket.radar.score) || 0; %><span id="tabMarketScore" class="tab-count-pill tabular-nums"><%= (mktScoreNum >= 0 ? '+' : '') + mktScoreNum.toFixed(1) %></span><% } else { %><span id="tabMarketScore" class="tab-count-pill tabular-nums hidden"></span><% } %>
+                    </button>
                 </div>
 
                 <div id="feedSearchWrapper" class="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
@@ -341,6 +362,29 @@
                         <input id="pulseSearchInput" type="text" aria-label="搜索社媒议题与神评" placeholder="搜索欧美议题、阵营、神评或社区..."
                             class="kami-input w-full text-xs sm:text-sm py-2 pl-3.5 pr-8">
                         <button id="btnClearPulseSearch" type="button" data-action="clear-pulse-search" class="taste-search-clear hidden" title="清空社媒搜索" aria-label="清空社媒搜索">
+                            <i class="fa-solid fa-xmark text-xs" aria-hidden="true"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <div id="marketToolbarWrapper" class="hidden flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+                    <select id="marketIssueSelect" aria-label="切换全球金融市场概况期次" class="kami-input text-xs sm:text-sm py-2 px-3 cursor-pointer tabular-nums">
+                        <% if (ssrMarketIssues.length === 0) { %>
+                            <option value="">暂无已同步期次</option>
+                        <% } else { %>
+                            <% ssrMarketIssues.forEach(function(iss) {
+                                const mktSel = ssrActiveMarket && iss.key === ssrActiveMarket.key;
+                                const mktSc = iss.radar && typeof iss.radar.score === 'number' ? iss.radar.score : null;
+                                const mktScLabel = mktSc !== null ? (' (' + (mktSc >= 0 ? '+' : '') + mktSc.toFixed(1) + ')') : '';
+                            %>
+                            <option value="<%= iss.key %>" <%= mktSel ? 'selected' : '' %>><%= iss.date %> · 全球市场概况<%= mktScLabel %></option>
+                            <% }); %>
+                        <% } %>
+                    </select>
+                    <div class="taste-search-box flex-1 sm:w-72">
+                        <input id="marketSearchInput" type="text" aria-label="筛选金融标的或行业板块" placeholder="筛选标的、代码、A 股板块或概念..."
+                            class="kami-input w-full text-xs sm:text-sm py-2 pl-3.5 pr-8">
+                        <button id="btnClearMarketSearch" type="button" data-action="clear-market-search" class="taste-search-clear hidden" title="清空市场筛选" aria-label="清空市场筛选">
                             <i class="fa-solid fa-xmark text-xs" aria-hidden="true"></i>
                         </button>
                     </div>
@@ -694,6 +738,26 @@
                     <% } %>
                 </div>
             </section>
+
+            <section id="tabPanel-market" role="tabpanel" aria-labelledby="tabBtn-market" hidden="until-found">
+                <div id="marketSection" class="market-panel-inner space-y-5">
+                    <% if (!ssrActiveMarket) { %>
+                        <div class="kami-card py-14 text-center space-y-3">
+                            <div class="kami-tag mx-auto">全球金融交易市场概况</div>
+                            <h3 class="text-xl font-bold" style="color: var(--text-primary);">当前暂无已同步的全球金融交易市场概况</h3>
+                            <p class="text-sm max-w-md mx-auto" style="color: var(--text-muted);">运行 <code>/corefeed-market</code>（基于 <code>/gemini-tradingagents</code> brief）或执行 <code>npm run ag:market</code> 即可同步最新跨资产与 A 股全板块综述。</p>
+                        </div>
+                    <% } else { %>
+                        <article class="kami-card mkt-lead-sheet">
+                            <div class="mkt-lead-eyebrow">
+                                <span>全球金融交易市场概况 · <%= ssrActiveMarket.date %></span>
+                                <span><%= ssrActiveMarket.radar ? (ssrActiveMarket.radar.label + ' · ' + ((Number(ssrActiveMarket.radar.score) || 0) >= 0 ? '+' : '') + (Number(ssrActiveMarket.radar.score) || 0).toFixed(1)) : '' %></span>
+                            </div>
+                            <h2 class="mkt-lead-headline"><%= ssrActiveMarket.headline %></h2>
+                        </article>
+                    <% } %>
+                </div>
+            </section>
             </div>
         </main>
     </div>
@@ -788,7 +852,7 @@
 
     <div id="toastContainer" class="fixed bottom-5 right-5 z-50 space-y-2 max-w-sm" role="status" aria-live="polite" aria-atomic="false"></div>
 
-    <script id="corefeed-initial-state" type="application/json"><%- serializeForScript({ news: news || [], totalNews: Number(totalNews) || 0, displayedNews: Number(displayedNews) || 0, lastUpdated: lastUpdated || null, lastPublishedBy: (typeof lastPublishedBy !== 'undefined' && lastPublishedBy) || null, clientId: (typeof clientId !== 'undefined' && clientId) || null, githubSync: (typeof githubSync !== 'undefined' && githubSync) || null, schedule: (typeof schedule !== 'undefined' && schedule) || null, summaryArticle: summaryArticle || null, socialPulse: (typeof socialPulse !== 'undefined' && socialPulse) || null, audioBroadcast: (typeof audioBroadcast !== 'undefined' && audioBroadcast) || null }) %></script>
+    <script id="corefeed-initial-state" type="application/json"><%- serializeForScript({ news: news || [], totalNews: Number(totalNews) || 0, displayedNews: Number(displayedNews) || 0, lastUpdated: lastUpdated || null, lastPublishedBy: (typeof lastPublishedBy !== 'undefined' && lastPublishedBy) || null, clientId: (typeof clientId !== 'undefined' && clientId) || null, githubSync: (typeof githubSync !== 'undefined' && githubSync) || null, schedule: (typeof schedule !== 'undefined' && schedule) || null, summaryArticle: summaryArticle || null, socialPulse: (typeof socialPulse !== 'undefined' && socialPulse) || null, marketBrief: (typeof marketBrief !== 'undefined' && marketBrief) || null, audioBroadcast: (typeof audioBroadcast !== 'undefined' && audioBroadcast) || null }) %></script>
     <script src="/socket.io/socket.io.js"></script>
     <script type="module" src="/js/main.js?v=<%= assetVersion %>"></script>
 </body>

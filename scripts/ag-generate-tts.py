@@ -71,7 +71,7 @@ def _resolve_snapshot_raw_base() -> str:
                 return f"https://raw.githubusercontent.com/{owner}/{repo_name}/{encoded_branch}/{dir_part}"
             return f"https://raw.githubusercontent.com/{owner}/{repo_name}/{encoded_branch}"
         cleaned = snap_url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
-        for suffix in ("/manifest.json", "/news.json", "/latest.json", "/audio.json", "/briefing.json"):
+        for suffix in ("/manifest.json", "/news.json", "/latest.json", "/audio.json", "/market.json"):
             if cleaned.endswith(suffix):
                 return cleaned[: -len(suffix)]
     repo = os.environ.get("COREFEED_REPO", "alanhsun/CoreFeed").strip().strip("/") or "alanhsun/CoreFeed"
@@ -559,6 +559,234 @@ def build_pulse_broadcast_plan(data_dir: Path = DATA_DIR, pulse_file: Path | Non
     }
 
 
+def _fmt_spoken_pct(val: Any, mult100: bool = True) -> str:
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return "持平"
+    pct = n * 100.0 if mult100 else n
+    direction = "上涨" if pct > 0.005 else ("下跌" if pct < -0.005 else "基本持平")
+    if direction == "基本持平":
+        return "基本持平"
+    return f"{direction}百分之{abs(pct):.2f}"
+
+
+def _clean_market_spoken(text: str) -> str:
+    s = _clean_spoken_text(text)
+    # Remove parenthetical ticker codes like (^SOX), (399006.SZ), (DX-Y.NYB)
+    s = re.sub(r"[（(]\s*\^?[A-Za-z0-9._=-]{2,14}\s*[）)]", "", s)
+    # Replace standalone Yahoo index caret tickers with natural spoken names before stripping unknowns
+    caret_spoken = {
+        "^SOX": "费城半导体指数",
+        "^GSPC": "标普五百",
+        "^NDX": "纳指一百",
+        "^DJI": "道琼斯指数",
+        "^VIX": "恐慌指数",
+        "^TNX": "十年期美债收益率",
+        "^HSI": "恒生指数",
+    }
+    for sym, zh in caret_spoken.items():
+        s = s.replace(sym, zh)
+    s = re.sub(r"\^[A-Z]{2,6}", "", s)
+    s = re.sub(r"\s{2,}", " ", s)
+    return s.strip()
+
+
+def build_market_broadcast_plan(data_dir: Path = DATA_DIR, market_file: Path | None = None) -> dict[str, Any]:
+    target_path = market_file or (data_dir / "market_brief.json")
+    raw_doc = json.loads(target_path.read_text(encoding="utf-8"))
+    issues = list(raw_doc.get("issues") or ([raw_doc] if (raw_doc.get("radar") or raw_doc.get("assets")) else []))
+    if not issues:
+        raise RuntimeError(f"No market brief issues found in {target_path}")
+
+    latest_key = str(raw_doc.get("latestKey") or "")
+    issue = next((it for it in issues if it.get("key") == latest_key), issues[0])
+    issue_date = str(issue.get("date") or issue.get("local_date") or "")
+    m_date = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", issue_date)
+    spoken_date = f"{int(m_date.group(2))}月{int(m_date.group(3))}日" if m_date else "今日"
+
+    radar = issue.get("radar") or {}
+    radar_label = _clean_market_spoken(str(radar.get("label") or "分化轮动"))
+    radar_score = float(radar.get("score") or 0.0)
+    score_word = f"正{radar_score:.1f}" if radar_score > 0 else (f"负{abs(radar_score):.1f}" if radar_score < 0 else "零")
+    headline = _clean_market_spoken(str(issue.get("headline") or f"{issue_date}全球跨资产市场综述"))
+
+    assets = [a for a in (issue.get("assets") or []) if isinstance(a, dict) and a.get("status") == "ok"]
+    by_sym = {str(a.get("symbol") or ""): a for a in assets}
+    ashare = issue.get("ashare") or {}
+    ms = ashare.get("market_summary") or {}
+
+    # Chapter 1: Serena Opening
+    ch1_text = (
+        f"各位听众朋友好，欢迎收听聚核全球市场速览。"
+        f"今天是{spoken_date}，最新一期全球风险偏好雷达定位在{radar_label}，综合评分{score_word}分。"
+        f"本期节目先由评论员{MALE_ANCHOR_NAME}为您拆解全球宏观主线与跨资产背离，"
+        f"随后由我为您播报美股半导体、大宗加密以及中国 A 股与创业板全行业板块的核心数据。"
+    )
+
+    # Chapter 2: Lin_Yuan Macro Narrative & Divergences
+    ch2_lines = [f"听众朋友好。本期市场的核心主线是：{_ensure_sentence_end(headline)}"]
+    divergences = [str(d).strip() for d in (radar.get("divergences") or []) if str(d).strip()]
+    if divergences:
+        ch2_lines.append("先看跨资产量化雷达捕捉到的关键背离信号。")
+        for div in divergences[:3]:
+            ch2_lines.append(_ensure_sentence_end(_clean_market_spoken(div)))
+
+    raw_commentary = str(issue.get("commentary") or "").strip()
+    if raw_commentary:
+        comm_budget = 1400
+        comm_len = 0
+        for raw_line in raw_commentary.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            h_match = re.match(r"^#{1,6}\s+(?:\d+[.\u3001]\s*)?(.+)$", line)
+            if h_match:
+                h_txt = _clean_market_spoken(h_match.group(1))
+                if h_txt:
+                    piece = _ensure_sentence_end(f"来看{h_txt}")
+                    ch2_lines.append(piece)
+                    comm_len += len(piece)
+                continue
+            line_clean = _clean_market_spoken(re.sub(r"^[-*•]+\s+", "", line))
+            if not line_clean:
+                continue
+            piece = _ensure_sentence_end(line_clean)
+            if comm_len + len(piece) > comm_budget and comm_len > 250:
+                break
+            ch2_lines.append(piece)
+            comm_len += len(piece)
+    ch2_lines.append("接下来把时间交给 Serena，为您快速盘点全球六大市场基准与中国 A 股行业轮动。")
+    ch2_text = "\n".join(ch2_lines)
+
+    # Chapter 3: Serena Global Cross-Asset Matrix
+    ch3_lines = [f"好的，谢谢{MALE_ANCHOR_NAME}。先来盘点全球六大跨资产核心基准。"]
+    def _asset_line(sym: str, label_override: str | None = None) -> str:
+        a = by_sym.get(sym)
+        if not a:
+            return ""
+        nm = label_override or _clean_market_spoken(str(a.get("label") or sym))
+        c1 = _fmt_spoken_pct(a.get("chg_1d"))
+        c20 = _fmt_spoken_pct(a.get("chg_20d"))
+        tr = _clean_market_spoken(str(a.get("trend") or ""))
+        return f"{nm}最新单日{c1}，近二十日{c20}，均线处于{tr}状态。"
+
+    us_segs = [_asset_line(s, lbl) for s, lbl in (("^GSPC", "标普五百"), ("^NDX", "纳指一百"), ("^SOX", "费城半导体指数")) if s in by_sym]
+    if us_segs:
+        ch3_lines.append("美股与半导体方面：" + "".join(us_segs))
+    vix = by_sym.get("^VIX")
+    tnx = by_sym.get("^TNX")
+    dxy = by_sym.get("DX-Y.NYB")
+    rate_parts = []
+    if vix and vix.get("close") is not None:
+        rate_parts.append(f"恐慌指数 VIX 报{float(vix['close']):.2f}")
+    if tnx and tnx.get("close") is not None:
+        rate_parts.append(f"十年期美债收益率报百分之{float(tnx['close']):.2f}")
+    if dxy and dxy.get("close") is not None:
+        rate_parts.append(f"美元指数报{float(dxy['close']):.2f}")
+    if rate_parts:
+        ch3_lines.append("利率与流动性方面，" + "，".join(rate_parts) + "。")
+
+    cmd_segs = [_asset_line(s, lbl) for s, lbl in (("GC=F", "黄金"), ("CL=F", "WTI 原油"), ("HG=F", "铜"), ("BTCUSDT", "比特币")) if s in by_sym]
+    if cmd_segs:
+        ch3_lines.append("大宗商品与加密资产方面：" + "".join(cmd_segs))
+    ch3_text = "\n".join(ch3_lines)
+
+    # Chapter 4: Serena China A-Share, ChiNext & Desk Candidates
+    ch4_lines = ["再把目光转向中国 A 股、创业板与行业资金轮动。"]
+    hs_turn = float(ms.get("hs_turnover_yi") or 0.0)
+    if hs_turn > 0:
+        ch4_lines.append(
+            f"沪深两市单日总成交额约{hs_turn:,.0f}亿元，全市场上涨{int(ms.get('total_up') or 0)}家、下跌{int(ms.get('total_down') or 0)}家，"
+            f"上涨占比百分之{float(ms.get('up_ratio_pct') or 0):.1f}。"
+        )
+    cyb = by_sym.get("399006.SZ")
+    if cyb or float(ms.get("chinext_turnover_yi") or 0) > 0:
+        cyb_part = f"创业板指单日{_fmt_spoken_pct(cyb.get('chg_1d'))}，" if cyb else ""
+        cyb_turn = float(ms.get("chinext_turnover_yi") or 0)
+        cyb_share = float(ms.get("chinext_turnover_share_pct") or 0)
+        ch4_lines.append(f"创业板方面，{cyb_part}单日成交约{cyb_turn:,.0f}亿元，占沪深两市成交额的百分之{cyb_share:.1f}。")
+
+    top_ind = list(ashare.get("industries_primary_top") or [])[:4]
+    if top_ind:
+        top_txt = "、".join(
+            f"{_clean_market_spoken(str(r.get('name') or ''))}{_fmt_spoken_pct(r.get('chg_1d_pct'), False)}"
+            for r in top_ind if r.get("name")
+        )
+        ch4_lines.append(f"一级行业领涨主线集中在：{top_txt}。")
+
+    bot_ind = list(ashare.get("industries_primary_bottom") or [])[:3]
+    if bot_ind:
+        bot_txt = "、".join(
+            f"{_clean_market_spoken(str(r.get('name') or ''))}{_fmt_spoken_pct(r.get('chg_1d_pct'), False)}"
+            for r in bot_ind if r.get("name")
+        )
+        ch4_lines.append(f"逆势走弱或资金撤离的板块包括：{bot_txt}。")
+
+    cands = list(radar.get("desk_candidates") or [])[:3]
+    if cands:
+        cand_txt = "；".join(
+            f"{_clean_market_spoken(str(c.get('label') or c.get('symbol') or ''))}，{_clean_market_spoken(str(c.get('reason') or ''))}"
+            for c in cands
+        )
+        ch4_lines.append(f"最后，交易台高异动候选观察池重点提示：{cand_txt}。")
+
+    ch4_lines.append("以上就是本期聚核全球市场速览的全部内容。以上信息仅限投研分析参考，不构成任何投资建议。感谢收听，我们下个交易日再见。")
+    ch4_text = "\n".join(ch4_lines)
+
+    chapters: list[dict[str, Any]] = [
+        {
+            "index": 1,
+            "id": "market-opening",
+            "title": "市场开场导视",
+            "speaker": "Serena",
+            "speakerLabel": "Serena · 市场主播",
+            "instruct": "知性干练的财经电台女主播语气，吐字清晰精准，节奏稳健明快",
+            "text": ch1_text,
+        },
+        {
+            "index": 2,
+            "id": "market-macro",
+            "title": "风险偏好与宏观主线",
+            "speaker": MALE_ANCHOR_ID,
+            "speakerLabel": f"{MALE_ANCHOR_NAME} · 宏观评论",
+            "instruct": DEFAULT_MALE_ANCHOR_INSTRUCT,
+            "text": ch2_text,
+        },
+        {
+            "index": 3,
+            "id": "market-global",
+            "title": "全球六大跨资产扫描",
+            "speaker": "Serena",
+            "speakerLabel": "Serena · 市场主播",
+            "instruct": "专业克制的财经资讯女主播语气，数字播报清楚利落，停顿自然",
+            "text": ch3_text,
+        },
+        {
+            "index": 4,
+            "id": "market-ashare",
+            "title": "A 股创业板与行业轮动",
+            "speaker": "Serena",
+            "speakerLabel": "Serena · 市场主播",
+            "instruct": "专业克制的财经资讯女主播语气，条理分明，结尾温和客观",
+            "text": ch4_text,
+        },
+    ]
+
+    issue_key = str(issue.get("key") or f"daily:{issue_date}")
+    return {
+        "track": "market",
+        "label": "全球市场速览",
+        "title": f"{issue_date} · 全球金融市场双主播速览",
+        "subtitle": f"{radar_label} ({radar_score:+.1f}) · {MALE_ANCHOR_NAME} & Serena",
+        "issueKey": issue_key,
+        "editionTimestamp": str(issue.get("generated_at") or ""),
+        "scriptSha256": _compute_plan_script_sha256(chapters),
+        "totalChars": sum(len(ch["text"]) for ch in chapters),
+        "chapters": chapters,
+    }
+
+
 def _read_wav_float32_mono(wav_path: Path) -> tuple[np.ndarray, int]:
     if np is None:
         raise RuntimeError("numpy is required for WAV decoding/stitching (install via `pip install numpy`).")
@@ -829,7 +1057,7 @@ def _can_reuse_existing_track(
         plan_ed = str(plan.get("editionId") or "").strip()
         if plan_ed and str(existing.get("editionId") or "").strip() != plan_ed:
             return False
-    if track_key == "pulse":
+    if track_key in ("pulse", "market"):
         plan_issue = str(plan.get("issueKey") or "").strip()
         if plan_issue and str(existing.get("issueKey") or "").strip() != plan_issue:
             return False
@@ -839,9 +1067,10 @@ def _can_reuse_existing_track(
 def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Generate CoreFeed Dual-Anchor Qwen3-TTS 1.7B Broadcast Audio")
-    parser.add_argument("--mode", choices=("news", "pulse", "both"), default="news", help="Broadcast track(s) to synthesize")
+    parser.add_argument("--mode", choices=("news", "pulse", "market", "both", "all"), default="news", help="Broadcast track(s) to synthesize")
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR, help="CoreFeed data directory")
     parser.add_argument("--pulse-file", type=Path, default=None, help="Optional explicit social pulse JSON file")
+    parser.add_argument("--market-file", type=Path, default=None, help="Optional explicit market brief JSON file")
     parser.add_argument("--max-headlines", type=int, default=10, help="Number of curated news items to broadcast")
     parser.add_argument("--gpu", default="L4", help="Preferred Google Colab GPU tier (default: L4)")
     parser.add_argument("--speed", type=float, default=1.03, help="Speech speed multiplier (default: 1.03 crisp broadcast pace)")
@@ -859,10 +1088,12 @@ def main(argv: list[str] | None = None) -> int:
     broadcast_json_path = data_dir / "audio_broadcast.json"
 
     plans: list[dict[str, Any]] = []
-    if args.mode in ("news", "both"):
+    if args.mode in ("news", "both", "all"):
         plans.append(build_news_broadcast_plan(data_dir=data_dir, max_headlines=args.max_headlines))
-    if args.mode in ("pulse", "both"):
+    if args.mode in ("pulse", "both", "all"):
         plans.append(build_pulse_broadcast_plan(data_dir=data_dir, pulse_file=args.pulse_file))
+    if args.mode in ("market", "all"):
+        plans.append(build_market_broadcast_plan(data_dir=data_dir, market_file=args.market_file))
 
     total_chars = sum(int(p.get("totalChars") or sum(len(c.get("text") or "") for c in p.get("chapters") or [])) for p in plans)
     if args.max_total_chars > 0 and total_chars > args.max_total_chars:
@@ -1131,7 +1362,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
 
-        ordered_tracks = {k: tracks_map[k] for k in ("news", "pulse") if k in tracks_map}
+        ordered_tracks = {k: tracks_map[k] for k in ("news", "pulse", "market") if k in tracks_map}
         default_track = "news" if "news" in ordered_tracks else next(iter(ordered_tracks.keys()))
         final_bundle = {
             "version": "1.0",

@@ -521,7 +521,6 @@ describe('CoreFeed v3.0 — deploy-router.sh End-to-End Tests', () => {
             '/middleware:/app/middleware:ro',
             '/utils:/app/utils:ro',
             '/scripts:/app/scripts:ro',
-            '/integrations:/app/integrations:ro',
             '/server.js:/app/server.js:ro',
             '/package.json:/app/package.json:ro'
         ]) {

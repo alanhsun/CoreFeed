@@ -136,4 +136,4 @@ npm run ag:tts:news
 npm run ag:publish
 ```
 
-- `scripts/ag-publish.js` 会严格校验 `harvestId` 批次绑定、`keepParagraphs` 段号合法性、每篇报道的中文标题/导语/要点/逐段全文译文以及深度综述 `[NEWS_k]` 引注完整性，核对音频 `editionId` 一致性（自动剔除过期新闻音轨并保留有效社媒音轨），更新本地 `data/{news,summary,audio_broadcast,state}.json`，并通过 Git Plumbing + `--force-with-lease` 将 Schema v3.0 分域单提交快照（`manifest.json`、`news.json`、`pulse.json`、`audio.json`、`briefing.json`、`briefing.md` 及双主播语音 `briefing-news.mp3` / `briefing-pulse.mp3`）安全推送至远端 `ag-snapshot` 分支，供软路由按域增量拉取与网站顶部播放器同步展示与收听。
+- `scripts/ag-publish.js` 会严格校验 `harvestId` 批次绑定、`keepParagraphs` 段号合法性、每篇报道的中文标题/导语/要点/逐段全文译文以及深度综述 `[NEWS_k]` 引注完整性，核对音频 `editionId` 一致性（自动剔除过期新闻音轨并保留有效社媒/市场音轨），更新本地 `data/{news,summary,audio_broadcast,state}.json`，并通过 Git Plumbing + `--force-with-lease` 将 Schema v3.0 分域单提交快照（`manifest.json`、`news.json`、`pulse.json`、`market.json`、`audio.json` 及双主播语音 `briefing-news.mp3` / `briefing-pulse.mp3` / `briefing-market.mp3`）安全推送至远端 `ag-snapshot` 分支，供软路由按域增量拉取与网站顶部播放器同步展示与收听。

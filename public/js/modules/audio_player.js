@@ -194,6 +194,10 @@ export const audioPlayerMethods = {
             this.activeAudioTrack = 'pulse';
             return tracks.pulse;
         }
+        if (tracks.market) {
+            this.activeAudioTrack = 'market';
+            return tracks.market;
+        }
         return null;
     },
 
@@ -205,6 +209,9 @@ export const audioPlayerMethods = {
                 this.audioBroadcast = data.audioBroadcast;
                 this.renderBroadcastPlayer({ preservePlayback: true });
                 this.renderSocialPulse();
+                if (typeof this.renderMarketBrief === 'function') {
+                    this.renderMarketBrief();
+                }
             }
         } catch (_) {}
     },
@@ -268,7 +275,7 @@ export const audioPlayerMethods = {
         }
         deck.classList.remove('hidden');
 
-        ['news', 'pulse'].forEach((tk) => {
+        ['news', 'pulse', 'market'].forEach((tk) => {
             const pill = document.getElementById(`btnTrack-${tk}`);
             const durSpan = document.getElementById(`trackDur-${tk}`);
             const meta = tracks[tk] || null;

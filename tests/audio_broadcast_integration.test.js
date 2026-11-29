@@ -30,13 +30,15 @@ const TRACKED_FILES = [
     'news.json',
     'summary.json',
     'social_pulse.json',
+    'market_brief.json',
     'audio_broadcast.json',
     'state.json',
     'settings.json',
     'ag_candidates.json',
     'ag_compiled.json',
     path.join('audio', 'briefing-news.mp3'),
-    path.join('audio', 'briefing-pulse.mp3')
+    path.join('audio', 'briefing-pulse.mp3'),
+    path.join('audio', 'briefing-market.mp3')
 ];
 
 function createSyntheticMp3Buffer(tagLabel = 'NEWS') {
@@ -349,6 +351,11 @@ describe('CoreFeed x Qwen3-TTS Dual-Anchor Audio Broadcast Suite', () => {
                 ],
                 summary: '### 能源要闻\n全球跨境清洁电网互联协议签署 [NEWS_1]。'
             }, null, 2), 'utf8');
+
+            if (fs.existsSync(config.storage.marketBriefFile)) {
+                fs.unlinkSync(config.storage.marketBriefFile);
+            }
+            stateManager.updateMarketBrief(null, false);
 
             await runPublish({
                 candidates: path.join(tmpRoot, 'no_cand.json'),

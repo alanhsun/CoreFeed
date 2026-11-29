@@ -60,9 +60,6 @@ jobs:
           echo "${HOME_HTML}" | grep -q 'type="module"'
           ! echo "${HOME_HTML}" | grep -qE 'cdn\.tailwindcss\.com|fonts\.googleapis\.com|cdnjs\.cloudflare\.com'
 
-          # Verify Hermes Skill endpoint serves SKILL.md cleanly
-          curl -fsS http://127.0.0.1:3120/api/ai/hermes-skill/SKILL.md | grep -qi 'corefeed'
-
       - name: Log in to the Container registry
         uses: docker/login-action@v3
         with:

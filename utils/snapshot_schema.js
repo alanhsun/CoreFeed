@@ -17,6 +17,7 @@ const {
     stripNewsCitationsAndMarkdown
 } = require('./editorial_formatter');
 const { normalizeSocialPulseBundle } = require('../services/social_pulse_service');
+const { normalizeMarketBriefBundle } = require('../services/market_brief_service');
 const { normalizeAudioBroadcastBundle } = require('../services/audio_broadcast_service');
 
 const SNAPSHOT_SCHEMA_VERSION = '3.0';
@@ -333,6 +334,22 @@ function buildSnapshotArtifacts(snapshotPayload, options = {}) {
         }
     }
 
+    let marketPayload = null;
+    let marketJson = null;
+    let marketSha256 = null;
+    let marketBytes = 0;
+    if (snapshotPayload.marketBrief && typeof snapshotPayload.marketBrief === 'object') {
+        const normalizedMarket = normalizeMarketBriefBundle(snapshotPayload.marketBrief, {
+            updatedAt: snapshotPayload.marketBriefUpdatedAt || snapshotPayload.marketBrief.updatedAt
+        });
+        if (normalizedMarket && Array.isArray(normalizedMarket.issues) && normalizedMarket.issues.length > 0) {
+            marketPayload = normalizedMarket;
+            marketJson = JSON.stringify(marketPayload) + '\n';
+            marketSha256 = computeSha256(marketJson);
+            marketBytes = Buffer.byteLength(marketJson, 'utf8');
+        }
+    }
+
     let audioPayload = null;
     let audioJson = null;
     let audioSha256 = null;
@@ -392,6 +409,16 @@ function buildSnapshotArtifacts(snapshotPayload, options = {}) {
                     updatedAt: pulsePayload.updatedAt
                 }
                 : null,
+            market: marketPayload
+                ? {
+                    file: 'market.json',
+                    sha256: marketSha256,
+                    bytes: marketBytes,
+                    latestKey: marketPayload.latestKey,
+                    issueCount: marketPayload.issueCount,
+                    updatedAt: marketPayload.updatedAt
+                }
+                : null,
             audio: audioPayload
                 ? {
                     file: 'audio.json',
@@ -412,6 +439,7 @@ function buildSnapshotArtifacts(snapshotPayload, options = {}) {
         manifest: manifestPayload,
         newsDomain: newsPayload,
         pulseDomain: pulsePayload,
+        marketDomain: marketPayload,
         audioDomain: audioPayload
     });
 
@@ -432,6 +460,9 @@ function buildSnapshotArtifacts(snapshotPayload, options = {}) {
         pulsePayload,
         pulseJson,
         pulseSha256,
+        marketPayload,
+        marketJson,
+        marketSha256,
         audioPayload,
         audioJson,
         audioSha256,
@@ -440,16 +471,17 @@ function buildSnapshotArtifacts(snapshotPayload, options = {}) {
             manifest: manifestBytes,
             news: newsBytes,
             pulse: pulseBytes,
+            market: marketBytes,
             audio: audioBytes,
-            totalJson: manifestBytes + newsBytes + pulseBytes + audioBytes
+            totalJson: manifestBytes + newsBytes + pulseBytes + marketBytes + audioBytes
         }
     };
 }
 
 /**
- * 将分域文件 (`manifest` + `news.json` + `pulse.json` + `audio.json`) 组装为内存统一快照对象
+ * 将分域文件 (`manifest` + `news.json` + `pulse.json` + `market.json` + `audio.json`) 组装为内存统一快照对象
  */
-function reassembleCombinedSnapshot({ manifest = null, newsDomain = null, pulseDomain = null, audioDomain = null } = {}) {
+function reassembleCombinedSnapshot({ manifest = null, newsDomain = null, pulseDomain = null, marketDomain = null, audioDomain = null } = {}) {
     if (!newsDomain || typeof newsDomain !== 'object') return null;
 
     const newsList = Array.isArray(newsDomain.news) ? newsDomain.news : [];
@@ -476,6 +508,11 @@ function reassembleCombinedSnapshot({ manifest = null, newsDomain = null, pulseD
     if (pulseDomain && typeof pulseDomain === 'object') {
         combined.socialPulse = pulseDomain;
         combined.socialPulseUpdatedAt = pulseDomain.updatedAt || manifest?.domains?.pulse?.updatedAt || null;
+    }
+
+    if (marketDomain && typeof marketDomain === 'object') {
+        combined.marketBrief = marketDomain;
+        combined.marketBriefUpdatedAt = marketDomain.updatedAt || manifest?.domains?.market?.updatedAt || null;
     }
 
     if (audioDomain && typeof audioDomain === 'object') {

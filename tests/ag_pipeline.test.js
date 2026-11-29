@@ -46,6 +46,7 @@ const TRACKED_DATA_FILES = [
     'news.json',
     'summary.json',
     'social_pulse.json',
+    'market_brief.json',
     'audio_broadcast.json',
     'state.json',
     'settings.json',
@@ -1761,7 +1762,6 @@ describe('CoreFeed v2.0 — Antigravity Built-in LLM Editorial Pipeline & Snapsh
     it('16. CoreFeed v3.1 56-Source Multilingual Matrix, Stratified Candidate Sampling, Per-Source Freshness, RSS Item Filtering & CJK Scraping Adaptation', async () => {
         const { MATRIX_SCHEMA_VERSION, DEFAULT_GLOBAL_SOURCES, getGlobalSourceMatrix, getSourceAuthorityScore } = require('../config/global_sources');
         const { VALID_REGIONS } = require('../utils/editorial_formatter');
-        const { extractSpokenSourceName } = require('../utils/briefing_formatter');
         const { selectStratifiedCandidates } = require('../scripts/ag-harvest');
         const { cleanHeadlineSuffix, getLanguageLocaleConfig, isCjkLanguage, fetchFromGlobalSource, extractFullArticleContent } = require('../services/agent_tools');
 
@@ -1781,8 +1781,7 @@ describe('CoreFeed v2.0 — Antigravity Built-in LLM Editorial Pipeline & Snapsh
             'africanews', 'elpais-america', 'kyiv-independent'
         ]) {
             assert.ok(byId.has(expectedId), `Expected v3.1 source "${expectedId}" must exist`);
-            const spoken = extractSpokenSourceName(byId.get(expectedId).name);
-            assert.ok(/[\u4e00-\u9fff]/.test(spoken), `Source "${expectedId}" spoken name ("${spoken}") must resolve to Chinese for TTS`);
+            assert.ok(/[\u4e00-\u9fff]/.test(byId.get(expectedId).name), `Source "${expectedId}" name ("${byId.get(expectedId).name}") must include Chinese label`);
         }
 
         // Every one of the 12 VALID_REGIONS must have at least 1 built-in source

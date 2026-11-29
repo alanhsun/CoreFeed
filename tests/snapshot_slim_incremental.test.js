@@ -42,12 +42,14 @@ const BACKUP_TARGETS = [
     path.join(DATA_DIR, 'summary.json'),
     path.join(DATA_DIR, 'state.json'),
     path.join(DATA_DIR, 'social_pulse.json'),
+    path.join(DATA_DIR, 'market_brief.json'),
     path.join(DATA_DIR, 'audio_broadcast.json'),
     path.join(DATA_DIR, 'sync_state.json'),
     path.join(DATA_DIR, 'ag_candidates.json'),
     path.join(DATA_DIR, 'ag_compiled.json'),
     path.join(AUDIO_DIR, 'briefing-news.mp3'),
-    path.join(AUDIO_DIR, 'briefing-pulse.mp3')
+    path.join(AUDIO_DIR, 'briefing-pulse.mp3'),
+    path.join(AUDIO_DIR, 'briefing-market.mp3')
 ];
 
 function initGitRepoPair(tmpRoot) {
@@ -292,8 +294,6 @@ describe('CoreFeed v3.0 — Phase 3 Snapshot Slimming, Incremental Sync, Runtime
             assert.ok(treeFiles.includes('news.json'));
             assert.ok(treeFiles.includes('pulse.json'));
             assert.ok(treeFiles.includes('audio.json'));
-            assert.ok(treeFiles.includes('briefing.json'));
-            assert.ok(treeFiles.includes('briefing.md'));
             assert.ok(!treeFiles.includes('latest.json'), 'Q1=B: ag-snapshot must NOT contain latest.json');
 
             const newsDoc = JSON.parse(execFileSync('git', ['--git-dir', bareRemoteDir, 'show', 'ag-snapshot:news.json'], { encoding: 'utf8' }));

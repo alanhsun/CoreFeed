@@ -31,6 +31,7 @@ const {
     isSuspectedTestFixtureNews
 } = require('../utils/github_sync');
 const { SocialPulseService, normalizeSocialPulseBundle } = require('../services/social_pulse_service');
+const { MarketBriefService, normalizeMarketBriefBundle } = require('../services/market_brief_service');
 const { AudioBroadcastService, normalizeAudioBroadcastBundle } = require('../services/audio_broadcast_service');
 const {
     normalizeRegion,
@@ -229,6 +230,11 @@ function resolveEditionMatchedAudio({ localAudio, remoteSnap, editionId }) {
     const pulseTrack = localAudio?.tracks?.pulse || remoteSnap?.audioBroadcast?.tracks?.pulse || null;
     if (pulseTrack) {
         tracks.pulse = pulseTrack;
+    }
+
+    const marketTrack = localAudio?.tracks?.market || remoteSnap?.audioBroadcast?.tracks?.market || null;
+    if (marketTrack) {
+        tracks.market = marketTrack;
     }
 
     const effectiveAudio = Object.keys(tracks).length > 0
@@ -662,6 +668,30 @@ async function runPublish(customOptions = {}) {
         }
     }
 
+    const marketBriefService = new MarketBriefService(null, stateManager);
+    let existingMarket = null;
+    if (customOptions.marketBrief) {
+        existingMarket = normalizeMarketBriefBundle(customOptions.marketBrief);
+        if (existingMarket) {
+            await marketBriefService.saveBundle(existingMarket, { emit: false });
+        }
+    } else if (compiledData.marketBrief) {
+        existingMarket = normalizeMarketBriefBundle(compiledData.marketBrief);
+        if (existingMarket) {
+            await marketBriefService.saveBundle(existingMarket, { emit: false });
+        }
+    } else if (process.env.NODE_ENV !== 'test') {
+        existingMarket = await marketBriefService.syncFromExternalWorkspace({ emit: false });
+        if (!existingMarket) {
+            existingMarket = await marketBriefService.loadLocalBundle();
+        }
+    } else {
+        existingMarket = await marketBriefService.loadLocalBundle();
+        if (existingMarket) {
+            stateManager.updateMarketBrief(existingMarket, false);
+        }
+    }
+
     const audioBroadcastService = new AudioBroadcastService(null, stateManager);
     let localAudio = null;
     if (customOptions.audioBroadcast) {
@@ -743,6 +773,18 @@ async function runPublish(customOptions = {}) {
         }
     }
 
+    // 多客户端协同：继承远端 marketBrief（不覆盖丢失）
+    if (!existingMarket && remoteSnap?.marketBrief) {
+        const inheritedMarket = normalizeMarketBriefBundle(remoteSnap.marketBrief, {
+            updatedAt: remoteSnap.marketBriefUpdatedAt || remoteSnap.marketBrief.updatedAt
+        });
+        if (inheritedMarket && inheritedMarket.issueCount > 0) {
+            existingMarket = inheritedMarket;
+            await marketBriefService.saveBundle(existingMarket, { emit: false });
+            logger.info('AG-PUBLISH', `已从远端 ag-snapshot 继承保留全球金融市场概况 (${existingMarket.issueCount} 期)`);
+        }
+    }
+
     // 分轨匹配本期 editionId：剔除过期的 tracks.news，保留有效的 tracks.pulse（Q2=A）
     const audioMatch = resolveEditionMatchedAudio({
         localAudio,
@@ -763,7 +805,7 @@ async function runPublish(customOptions = {}) {
     const extraPoolNews = curatedArticles.length > finalNews.length
         ? curatedArticles.slice(finalNews.length)
         : [];
-    const buildSnapshotPayload = (pulseBundle, audioBundle) => ({
+    const buildSnapshotPayload = (pulseBundle, marketBundle, audioBundle) => ({
         version: '3.0',
         schemaVersion: '3.0',
         editionId,
@@ -786,6 +828,12 @@ async function runPublish(customOptions = {}) {
                 socialPulseUpdatedAt: pulseBundle.updatedAt
             }
             : {}),
+        ...(marketBundle && marketBundle.issueCount > 0
+            ? {
+                marketBrief: marketBundle,
+                marketBriefUpdatedAt: marketBundle.updatedAt
+            }
+            : {}),
         ...(audioBundle && audioBundle.trackCount > 0
             ? {
                 audioBroadcast: audioBundle,
@@ -794,7 +842,7 @@ async function runPublish(customOptions = {}) {
             : {})
     });
 
-    let snapshotPayload = buildSnapshotPayload(existingPulse, existingAudio);
+    let snapshotPayload = buildSnapshotPayload(existingPulse, existingMarket, existingAudio);
 
     if (opts.snapshotOut) {
         await writeJsonFile(opts.snapshotOut, snapshotPayload);
@@ -877,13 +925,19 @@ async function runPublish(customOptions = {}) {
                             });
                             if (mergedPulse) existingPulse = mergedPulse;
                         }
+                        if (freshRemote.snapshot.marketBrief) {
+                            const mergedMarket = normalizeMarketBriefBundle(freshRemote.snapshot.marketBrief, {
+                                updatedAt: freshRemote.snapshot.marketBriefUpdatedAt || freshRemote.snapshot.marketBrief.updatedAt
+                            });
+                            if (mergedMarket) existingMarket = mergedMarket;
+                        }
                         const retriedAudioMatch = resolveEditionMatchedAudio({
                             localAudio: existingAudio,
                             remoteSnap: freshRemote.snapshot,
                             editionId
                         });
                         existingAudio = retriedAudioMatch.effectiveAudio;
-                        snapshotPayload = buildSnapshotPayload(existingPulse, existingAudio);
+                        snapshotPayload = buildSnapshotPayload(existingPulse, existingMarket, existingAudio);
                         githubSyncResult = tryPush(snapshotPayload, freshRemote.commitSha);
                     } else {
                         throw firstPushErr;
@@ -944,6 +998,12 @@ async function runPublish(customOptions = {}) {
                         ? {
                             socialPulse: existingPulse,
                             socialPulseUpdatedAt: existingPulse.updatedAt
+                        }
+                        : {}),
+                    ...(existingMarket && existingMarket.issueCount > 0
+                        ? {
+                            marketBrief: existingMarket,
+                            marketBriefUpdatedAt: existingMarket.updatedAt
                         }
                         : {}),
                     ...(existingAudio && existingAudio.trackCount > 0

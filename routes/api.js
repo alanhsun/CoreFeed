@@ -14,7 +14,6 @@ const config = require('../config');
 const { readJsonFile, writeJsonFile } = require('../utils/helpers');
 const logger = require('../utils/logger');
 const { applySnapshotToRouter } = require('../utils/github_sync');
-const { buildAiBriefing } = require('../utils/briefing_formatter');
 const { renderSafeSummaryHtml } = require('../utils/editorial_formatter');
 const asyncHandler = require('../utils/async_handler');
 const {
@@ -26,6 +25,7 @@ const {
 const { createImageProxyHandler, validateSnapshotUrl } = require('./image_proxy');
 const { version: APP_VERSION } = require('../package.json');
 const { normalizeSocialPulseBundle } = require('../services/social_pulse_service');
+const { normalizeMarketBriefBundle } = require('../services/market_brief_service');
 const {
     VALID_TRACK_KEYS,
     AudioBroadcastService
@@ -191,6 +191,46 @@ function initializeApiRoutes(services, io, stateManager) {
             res.status(500).json({
                 success: false,
                 message: '同步社媒热议失败: ' + error.message
+            });
+        }
+    }));
+
+    /**
+     * 接收由外部 Agent 单独同步的全球金融交易市场概况 (Gemini TradingAgents Brief) 数据包
+     */
+    router.post('/agent/publish-market', requirePublishSecret, asyncHandler(async (req, res) => {
+        try {
+            const rawInput = req.body?.marketBrief || req.body;
+            const normalized = normalizeMarketBriefBundle(rawInput);
+            if (!normalized) {
+                return res.status(400).json({
+                    success: false,
+                    message: '无效的 marketBrief 数据包（缺少有效日期、雷达或资产行情字段）'
+                });
+            }
+
+            if (config.storage?.marketBriefFile) {
+                await writeJsonFile(config.storage.marketBriefFile, normalized);
+            }
+            if (typeof stateManager.updateMarketBrief === 'function') {
+                stateManager.updateMarketBrief(normalized);
+            } else {
+                stateManager.set('marketBrief', normalized);
+            }
+            await stateManager.saveToFile();
+
+            res.json({
+                success: true,
+                issueCount: normalized.issueCount,
+                latestKey: normalized.latestKey,
+                updatedAt: normalized.updatedAt,
+                message: `成功同步 ${normalized.issueCount} 期全球金融交易市场概况`
+            });
+        } catch (error) {
+            logger.error('API', '接收全球金融交易市场概况数据失败', error.message);
+            res.status(500).json({
+                success: false,
+                message: '同步全球金融市场概况失败: ' + error.message
             });
         }
     }));
@@ -373,6 +413,33 @@ function initializeApiRoutes(services, io, stateManager) {
     }));
 
     /**
+     * 获取全球金融交易市场概况数据包（支持可选 ?key=daily:YYYY-MM-DD 查询指定期次）
+     */
+    router.get('/market', asyncHandler(async (req, res) => {
+        let market = stateManager.get('marketBrief');
+        if (!market && config.storage?.marketBriefFile) {
+            const loaded = await readJsonFile(config.storage.marketBriefFile, null);
+            market = normalizeMarketBriefBundle(loaded);
+            if (market) {
+                stateManager.set('marketBrief', market, false);
+            }
+        }
+        const requestedKey = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+        let selectedIssue = null;
+        if (market && Array.isArray(market.issues) && market.issues.length > 0) {
+            selectedIssue = (requestedKey && market.issues.find(it => it.key === requestedKey || it.date === requestedKey)) ||
+                market.issues.find(it => it.key === market.latestKey) ||
+                market.issues[0];
+        }
+        res.json({
+            success: true,
+            available: Boolean(market && market.issues?.length),
+            marketBrief: market || null,
+            selectedIssue
+        });
+    }));
+
+    /**
      * 获取双主播语音播报元数据与章节清单 (GET /api/audio)
      */
     router.get('/audio', asyncHandler(async (req, res) => {
@@ -454,6 +521,7 @@ function initializeApiRoutes(services, io, stateManager) {
         const newsData = stateManager.get('newsData') || [];
         const summaryArticle = stateManager.get('summaryArticle');
         const socialPulse = stateManager.get('socialPulse');
+        const marketBrief = stateManager.get('marketBrief');
         const audioBroadcast = stateManager.get('audioBroadcast');
 
         res.json({
@@ -472,6 +540,10 @@ function initializeApiRoutes(services, io, stateManager) {
             socialPulseCount: socialPulse?.issueCount || 0,
             socialPulseLatestKey: socialPulse?.latestKey || null,
             socialPulseUpdatedAt: socialPulse?.updatedAt || null,
+            hasMarketBrief: Boolean(marketBrief && marketBrief.issueCount > 0),
+            marketBriefCount: marketBrief?.issueCount || 0,
+            marketBriefLatestKey: marketBrief?.latestKey || null,
+            marketBriefUpdatedAt: marketBrief?.updatedAt || null,
             hasAudioBroadcast: Boolean(audioBroadcast && audioBroadcast.trackCount > 0),
             audioTrackCount: audioBroadcast?.trackCount || 0,
             audioUpdatedAt: audioBroadcast?.updatedAt || null,
@@ -652,7 +724,11 @@ function initializeApiRoutes(services, io, stateManager) {
             const currentLastUpdated = stateManager.get('lastUpdated') || newsService.getLastUpdated();
             const currentSummary = stateManager.get('summaryArticle');
             const currentPulse = stateManager.get('socialPulse');
+            const currentMarket = stateManager.get('marketBrief');
             const currentAudio = stateManager.get('audioBroadcast');
+            const latestMarketIssue = currentMarket && Array.isArray(currentMarket.issues) && currentMarket.issues.length > 0
+                ? (currentMarket.issues.find(i => i.key === currentMarket.latestKey) || currentMarket.issues[0])
+                : null;
 
             const responseData = {
                 meta: {
@@ -695,6 +771,19 @@ function initializeApiRoutes(services, io, stateManager) {
                     latestKey: currentPulse.latestKey,
                     issueCount: currentPulse.issueCount
                 } : { available: false },
+                marketBrief: currentMarket ? {
+                    available: true,
+                    updatedAt: currentMarket.updatedAt,
+                    latestKey: currentMarket.latestKey,
+                    issueCount: currentMarket.issueCount,
+                    date: latestMarketIssue?.date || null,
+                    headline: latestMarketIssue?.headline || null,
+                    radar: latestMarketIssue?.radar ? {
+                        score: latestMarketIssue.radar.score,
+                        label: latestMarketIssue.radar.label,
+                        tone: latestMarketIssue.radar.tone
+                    } : null
+                } : { available: false },
                 audioBroadcast: currentAudio ? {
                     available: true,
                     updatedAt: currentAudio.updatedAt,
@@ -714,106 +803,6 @@ function initializeApiRoutes(services, io, stateManager) {
                 message: '获取数据失败: ' + error.message
             });
         }
-    });
-
-    // ==================== 5. AI 助手精编直读与智能音箱口播接口 (/api/ai/*) ====================
-
-    const resolveCurrentNewsAndSummary = async () => {
-        const allEnhanced = stateManager.get('allEnhancedNews');
-        const displayed = stateManager.get('newsData') || newsService.getNewsData() || [];
-        const newsList = Array.isArray(allEnhanced) && allEnhanced.length >= displayed.length && displayed.length === 0
-            ? allEnhanced
-            : displayed;
-        const lastUpdated = stateManager.get('lastUpdated') || newsService.getLastUpdated();
-        const lastPublishedBy =
-            stateManager.get('lastPublishedBy') ||
-            (githubSyncManager ? githubSyncManager.getStatus().publishedBy : null) ||
-            null;
-
-        let summaryArticle = stateManager.get('summaryArticle');
-        if (!summaryArticle) {
-            try {
-                const loaded = await readJsonFile(config.storage.summaryFile);
-                if (loaded && loaded.article) {
-                    summaryArticle = loaded.article;
-                    stateManager.set('summaryArticle', summaryArticle, false);
-                }
-            } catch (_) {
-                // ignore missing summary file
-            }
-        }
-        return { newsList, summaryArticle, lastUpdated, lastPublishedBy };
-    };
-
-    const handleAiBriefing = async (req, res, forcedQuery = {}) => {
-        try {
-            const { newsList, summaryArticle, lastUpdated, lastPublishedBy } = await resolveCurrentNewsAndSummary();
-            const mergedQuery = { ...(req.query || {}), ...forcedQuery };
-            const briefing = buildAiBriefing({
-                newsList,
-                summaryArticle,
-                lastUpdated,
-                lastPublishedBy,
-                query: mergedQuery
-            });
-
-            if (mergedQuery.mode === 'article' && briefing.items.length === 0) {
-                return res.status(404).json({
-                    success: false,
-                    message: '未找到指定序号或 ID 的精编报道'
-                });
-            }
-
-            const format = String(mergedQuery.format || 'json').toLowerCase().trim();
-            if (format === 'markdown' || format === 'md') {
-                res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
-                return res.send(briefing.markdown);
-            }
-            if (format === 'tts' || format === 'speech') {
-                res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-                return res.send(briefing.tts.fullText + '\n');
-            }
-            if (format === 'oral' || format === 'short') {
-                res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-                return res.send(briefing.tts.shortText + '\n');
-            }
-
-            return res.json(briefing);
-        } catch (error) {
-            logger.error('API', '生成 AI 简报数据失败', error.message);
-            return res.status(500).json({
-                success: false,
-                message: '生成 AI 简报失败: ' + error.message
-            });
-        }
-    };
-
-    router.get('/ai/briefing', asyncHandler((req, res) => handleAiBriefing(req, res)));
-    router.get('/ai/briefing.md', asyncHandler((req, res) => handleAiBriefing(req, res, { format: 'markdown' })));
-    router.get('/ai/article/:ref', asyncHandler((req, res) => {
-        const ref = String(req.params.ref || '').trim();
-        const isOneBasedIdx = /^\d+$/.test(ref);
-        return handleAiBriefing(req, res, {
-            mode: 'article',
-            detail: 'full',
-            ...(isOneBasedIdx ? { index: ref } : { id: ref })
-        });
-    }));
-
-    const HERMES_SKILL_FILES = {
-        'install.sh': path.join(__dirname, '..', 'integrations', 'hermes-skill', 'install.sh'),
-        'install.ps1': path.join(__dirname, '..', 'integrations', 'hermes-skill', 'install.ps1'),
-        'SKILL.md': path.join(__dirname, '..', 'integrations', 'hermes-skill', 'corefeed-news', 'SKILL.md'),
-        'corefeed_cli.py': path.join(__dirname, '..', 'integrations', 'hermes-skill', 'corefeed-news', 'scripts', 'corefeed_cli.py')
-    };
-
-    router.get('/ai/hermes-skill/:file', (req, res) => {
-        const targetPath = HERMES_SKILL_FILES[req.params.file];
-        if (!targetPath || !fs.existsSync(targetPath)) {
-            return res.status(404).json({ success: false, message: '未找到请求的 Hermes 技能文件' });
-        }
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        return res.send(fs.readFileSync(targetPath, 'utf8'));
     });
 
     return router;

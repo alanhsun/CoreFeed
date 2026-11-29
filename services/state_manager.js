@@ -20,6 +20,8 @@ class StateManager extends EventEmitter {
             summaryArticle: null,
             socialPulse: null,
             lastSocialPulseUpdatedAt: null,
+            marketBrief: null,
+            lastMarketBriefUpdatedAt: null,
             audioBroadcast: null,
             lastAudioBroadcastUpdatedAt: null,
             sourceStats: [],
@@ -158,6 +160,23 @@ class StateManager extends EventEmitter {
     }
 
     /**
+     * 更新全球金融交易市场概况数据
+     * @param {Object|null} marketBrief - 标准化后的全球金融市场概况数据包
+     * @param {boolean} emit - 是否广播事件
+     */
+    updateMarketBrief(marketBrief, emit = true) {
+        const updatedAt = marketBrief?.updatedAt || (marketBrief ? new Date().toISOString() : null);
+        this.setBatch({
+            marketBrief: marketBrief || null,
+            lastMarketBriefUpdatedAt: updatedAt
+        }, emit);
+        logger.info('STATE', '全球金融交易市场概况数据更新完成', {
+            issueCount: marketBrief?.issueCount || 0,
+            latestKey: marketBrief?.latestKey || null
+        });
+    }
+
+    /**
      * 更新双主播语音播报数据
      * @param {Object|null} audioBroadcast - 标准化后的语音播报元数据对象
      * @param {boolean} emit - 是否广播事件
@@ -230,6 +249,8 @@ class StateManager extends EventEmitter {
                 summaryArticle: null,
                 socialPulse: null,
                 lastSocialPulseUpdatedAt: null,
+                marketBrief: null,
+                lastMarketBriefUpdatedAt: null,
                 audioBroadcast: null,
                 lastAudioBroadcastUpdatedAt: null,
                 sourceStats: [],
@@ -266,6 +287,7 @@ class StateManager extends EventEmitter {
             const hasValidData =
                 (this.state.newsData && this.state.newsData.length > 0) ||
                 Boolean(this.state.socialPulse && Array.isArray(this.state.socialPulse.issues) && this.state.socialPulse.issues.length > 0) ||
+                Boolean(this.state.marketBrief && Array.isArray(this.state.marketBrief.issues) && this.state.marketBrief.issues.length > 0) ||
                 Boolean(this.state.audioBroadcast && this.state.audioBroadcast.tracks && Object.keys(this.state.audioBroadcast.tracks).length > 0);
             if (!hasValidData) {
                 return false;

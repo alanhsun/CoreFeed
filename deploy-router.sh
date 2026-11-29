@@ -143,7 +143,7 @@ backup_code_tree() {
   _backup="$2"
   rm -rf "${_backup:?}" || return 1
   _found="0"
-  for _dir in public views services config routes middleware utils scripts integrations; do
+  for _dir in public views services config routes middleware utils scripts; do
     if [ -d "${_root}/${_dir}" ]; then
       if [ "$_found" = "0" ]; then
         mkdir -p "${_backup}" || return 1
@@ -168,7 +168,7 @@ restore_code_tree() {
   _backup="$1"
   _root="$2"
   [ -d "${_backup}" ] || return 0
-  for _dir in public views services config routes middleware utils scripts integrations; do
+  for _dir in public views services config routes middleware utils scripts; do
     rm -rf "${_root:?}/${_dir}" || return 1
     if [ -d "${_backup}/${_dir}" ]; then
       cp -rf "${_backup}/${_dir}" "${_root}/" || return 1
@@ -186,7 +186,7 @@ restore_code_tree() {
 sync_code_tree() {
   _src="$1"
   _dst="$2"
-  for _dir in public views services config routes middleware utils scripts integrations; do
+  for _dir in public views services config routes middleware utils scripts; do
     if [ -d "${_src}/${_dir}" ]; then
       rm -rf "${_dst:?}/${_dir}" || return 1
       cp -rf "${_src}/${_dir}" "${_dst}/" || return 1
@@ -590,7 +590,6 @@ if [ "${SYNC_OK}" = "1" ]; then
     -v "${REMOTE_DIR}/middleware:/app/middleware:ro" \
     -v "${REMOTE_DIR}/utils:/app/utils:ro" \
     -v "${REMOTE_DIR}/scripts:/app/scripts:ro" \
-    -v "${REMOTE_DIR}/integrations:/app/integrations:ro" \
     -v "${REMOTE_DIR}/server.js:/app/server.js:ro" \
     -v "${REMOTE_DIR}/package.json:/app/package.json:ro" \
     "${IMAGE_NAME}"; then
