@@ -232,7 +232,9 @@ async function runTtsSynthesis(customOptions = {}) {
 
         const targetTracks = opts.mode === 'all'
             ? ['news', 'pulse', 'market']
-            : (opts.mode === 'both' ? ['news', 'pulse'] : [opts.mode]);
+            : (opts.mode === 'news_market'
+                ? ['news', 'market']
+                : (opts.mode === 'both' ? ['news', 'pulse'] : [opts.mode]));
         for (const tk of targetTracks) {
             const trackMeta = bundle.tracks?.[tk];
             const audioPath = audioSvc.getTrackAudioPath(tk);

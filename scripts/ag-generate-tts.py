@@ -1067,7 +1067,7 @@ def _can_reuse_existing_track(
 def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Generate CoreFeed Dual-Anchor Qwen3-TTS 1.7B Broadcast Audio")
-    parser.add_argument("--mode", choices=("news", "pulse", "market", "both", "all"), default="news", help="Broadcast track(s) to synthesize")
+    parser.add_argument("--mode", choices=("news", "pulse", "market", "both", "news_market", "all"), default="news", help="Broadcast track(s) to synthesize")
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR, help="CoreFeed data directory")
     parser.add_argument("--pulse-file", type=Path, default=None, help="Optional explicit social pulse JSON file")
     parser.add_argument("--market-file", type=Path, default=None, help="Optional explicit market brief JSON file")
@@ -1088,12 +1088,16 @@ def main(argv: list[str] | None = None) -> int:
     broadcast_json_path = data_dir / "audio_broadcast.json"
 
     plans: list[dict[str, Any]] = []
-    if args.mode in ("news", "both", "all"):
+    if args.mode in ("news", "both", "news_market", "all"):
         plans.append(build_news_broadcast_plan(data_dir=data_dir, max_headlines=args.max_headlines))
     if args.mode in ("pulse", "both", "all"):
         plans.append(build_pulse_broadcast_plan(data_dir=data_dir, pulse_file=args.pulse_file))
-    if args.mode in ("market", "all"):
-        plans.append(build_market_broadcast_plan(data_dir=data_dir, market_file=args.market_file))
+    if args.mode in ("market", "news_market", "all"):
+        market_src = args.market_file or (data_dir / "market_brief.json")
+        if args.mode == "news_market" and not market_src.is_file():
+            print(f"[WARN] market brief file missing ({market_src}); continuing with news track only", file=sys.stderr)
+        else:
+            plans.append(build_market_broadcast_plan(data_dir=data_dir, market_file=args.market_file))
 
     total_chars = sum(int(p.get("totalChars") or sum(len(c.get("text") or "") for c in p.get("chapters") or [])) for p in plans)
     if args.max_total_chars > 0 and total_chars > args.max_total_chars:

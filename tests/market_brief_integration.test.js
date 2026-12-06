@@ -527,6 +527,22 @@ describe('CoreFeed 全球金融交易市场概况 (Market Brief) 全链路集成
             assert.equal(parsed.plans[0].track, 'market');
             assert.equal(parsed.plans[0].chapters.length, 4);
             assert.ok(!parsed.plans[0].chapters.map(c => c.text).join('\n').includes('^SOX'), 'TTS script should strip raw ^SOX ticker symbol');
+
+            // 4c. ag-generate-tts.py --mode news_market --dry-run-script combines news + market in one session
+            fs.writeFileSync(path.join(tmpTtsDir, 'news.json'), JSON.stringify({
+                editionId: 'ed-nm-test',
+                lastUpdated: '2026-12-07T00:00:00.000Z',
+                news: [makeSampleNewsArticle(1)]
+            }, null, 2), 'utf8');
+            fs.writeFileSync(path.join(tmpTtsDir, 'summary.json'), JSON.stringify({
+                editionId: 'ed-nm-test',
+                article: { title: '测试综述', content: '### 宏观\n全球市场测试摘要 [NEWS_1]。' }
+            }, null, 2), 'utf8');
+            const nmProc = await runPythonAsync([ttsScript, '--mode', 'news_market', '--dry-run-script', '--data-dir', tmpTtsDir]);
+            assert.equal(nmProc.status, 0, nmProc.stderr);
+            const nmParsed = JSON.parse(nmProc.stdout);
+            assert.equal(nmParsed.ok, true);
+            assert.deepEqual(nmParsed.plans.map(p => p.track), ['news', 'market']);
         } finally {
             fs.rmSync(tmpTtsDir, { recursive: true, force: true });
         }
