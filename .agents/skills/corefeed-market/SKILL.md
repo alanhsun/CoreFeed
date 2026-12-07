@@ -80,6 +80,7 @@ npm run ag:market
 ```
 
 - `scripts/ag-sync-market.js` 会保留最近 **14 期**每日市场概况历史，在不修改 `news.json`、`pulse.json` 与要闻 `publishedAt` 的前提下，通过 Git Plumbing + `--force-with-lease` 将独立 `market.json`（及更新后的 `manifest.json`、可选 `briefing-market.mp3`）推送至 `ag-snapshot` 分支；若本地 CoreFeed 服务在线，还会同步调用 `POST /api/agent/publish-market` 实时刷新前端页面。
+- （可选）执行 `node scripts/ag-feishu-push.js --mode=market --allow-failure` 将本期「全球市场速览」交互卡片与可播放语音附件推送至个人飞书（需在 `.env` 配置飞书自建应用或 Webhook）。
 
 ---
 

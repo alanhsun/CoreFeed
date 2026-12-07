@@ -69,6 +69,7 @@ ssh root@<YOUR_SERVER_IP> "sh /opt/corefeed/deploy-router.sh"
 | `npm run ag:tts:news` | 调用 Google Colab `Qwen3-TTS 1.7B` 为最新全球要闻合成 `林远 + Serena` 双主播播音并自动退机 |
 | `npm run ag:tts:pulse` | 调用 Google Colab `Qwen3-TTS 1.7B` 为最新欧美社媒热议合成双主播早班车播音并自动退机 |
 | `npm run ag:tts:market` | 调用 Google Colab `Qwen3-TTS 1.7B` 为最新全球金融市场概况合成双主播速览播音并自动退机 |
+| `npm run ag:feishu` | 将已生成的双主播语音播报（交互卡片 + 原生 Opus 语音/MP3 附件）推送至个人飞书（支持 `--dry-run` 预演） |
 | `npm run ag:publish` | 校验 `data/ag_compiled.json` 大模型精编产物并连同播音文件发布至 GitHub `ag-snapshot` 分支 |
 | `npm start` | 启动 CoreFeed Web 阅读服务端（默认端口 `3120`） |
 | `npm test` | 运行全量端到端自动化测试套件 |

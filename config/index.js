@@ -203,7 +203,22 @@ function buildConfig() {
             socialPulseFile: path.join(__dirname, '..', 'data', 'social_pulse.json'),
             marketBriefFile: path.join(__dirname, '..', 'data', 'market_brief.json'),
             audioBroadcastFile: path.join(__dirname, '..', 'data', 'audio_broadcast.json'),
+            feishuPushStateFile: path.join(__dirname, '..', 'data', 'feishu_push_state.json'),
             settingsFile: SETTINGS_FILE_PATH
+        },
+
+        // 个人飞书语音播报推送配置（首选飞书自建应用私聊发送真音频 + 摘要卡片，兼容自定义 Webhook 回退）
+        feishu: {
+            enabled: process.env.FEISHU_ENABLED !== undefined ? getBooleanConfig('FEISHU_ENABLED', true) : undefined,
+            appId: getConfig('FEISHU_APP_ID', ''),
+            appSecret: getConfig('FEISHU_APP_SECRET', ''),
+            receiveId: getConfig('FEISHU_RECEIVE_ID', ''),
+            receiveIdType: getConfig('FEISHU_RECEIVE_ID_TYPE', ''),
+            audioMode: getConfig('FEISHU_AUDIO_MODE', 'auto'),
+            webUrl: getConfig('FEISHU_COREFEED_WEB_URL', 'http://10.10.20.10:3120'),
+            webhookUrl: getConfig('FEISHU_WEBHOOK_URL', ''),
+            webhookSecret: getConfig('FEISHU_WEBHOOK_SECRET', ''),
+            apiBaseUrl: getConfig('FEISHU_API_BASE_URL', 'https://open.feishu.cn/open-apis')
         },
 
         // 日志配置

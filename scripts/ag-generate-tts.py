@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 import urllib.parse
 import wave
@@ -1008,7 +1009,7 @@ def _verify_zero_billing(receipt: dict[str, Any] | None) -> tuple[bool, str]:
     return True, "verified 0.0 CU/hr and 0 active assignments"
 
 
-def _check_colab_login_and_balance(timeout_sec: int = 60) -> dict[str, Any]:
+def _query_colab_status_json(timeout_sec: int = 60) -> dict[str, Any]:
     try:
         proc = subprocess.run(
             [sys.executable, str(DEPLOY_COLAB_SCRIPT), "status"],
@@ -1024,14 +1025,67 @@ def _check_colab_login_and_balance(timeout_sec: int = 60) -> dict[str, Any]:
     for line in (proc.stdout or "").splitlines():
         s = line.strip()
         if s.startswith("{") and s.endswith("}"):
-            info = json.loads(s)
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict) and ("logged_in" in parsed or "active_assignments" in parsed):
+                    info = parsed
+                    break
+            except Exception:
+                continue
+    return info
+
+
+def _count_active_assignments(info: dict[str, Any]) -> int:
+    raw = info.get("active_assignments")
+    if isinstance(raw, int):
+        return max(0, raw)
+    if isinstance(raw, (list, tuple, dict)):
+        return len(raw)
+    try:
+        return max(0, int(str(raw).strip()))
+    except Exception:
+        return 0
+
+
+def _check_colab_login_and_balance(
+    timeout_sec: int = 60,
+    wait_colab_sec: int = 480,
+    poll_interval_sec: int = 20,
+) -> dict[str, Any]:
+    info = _query_colab_status_json(timeout_sec=timeout_sec)
     if not info.get("logged_in"):
         raise RuntimeError("Google Colab OAuth is not logged in. Run `colab_bridge.py auth_url` to re-authorize.")
     bal = float(info.get("paid_balance") or 0.0)
     if bal <= 1.0:
         raise RuntimeError(f"Insufficient Google Colab compute balance: {bal} CU (must be > 1.0 CU).")
+
+    active_n = _count_active_assignments(info)
+    if active_n > 0 and wait_colab_sec > 0:
+        deadline = time.monotonic() + float(wait_colab_sec)
+        print(
+            f"[COLAB-WAIT] Detected active sibling Colab VM(s) (active_assignments={active_n}); "
+            f"waiting up to {wait_colab_sec}s (polling every {poll_interval_sec}s) to avoid concurrent quota collision...",
+            flush=True,
+        )
+        while active_n > 0 and time.monotonic() < deadline:
+            remaining = max(0, int(deadline - time.monotonic()))
+            sleep_for = min(poll_interval_sec, max(1, remaining))
+            time.sleep(sleep_for)
+            info = _query_colab_status_json(timeout_sec=timeout_sec)
+            active_n = _count_active_assignments(info)
+            if active_n > 0:
+                print(
+                    f"[COLAB-WAIT] Still active_assignments={active_n} (remaining wait ~{max(0, int(deadline - time.monotonic()))}s)...",
+                    flush=True,
+                )
+        if active_n > 0:
+            raise RuntimeError(
+                f"Colab account still has active_assignments={active_n} after waiting {wait_colab_sec}s; "
+                "aborting without terminating sibling VM(s)."
+            )
+
     print(
-        f"[COLAB-STATUS] logged_in=True | paid_balance={bal} CU | active_assignments={info.get('active_assignments')}",
+        f"[COLAB-STATUS] logged_in=True | paid_balance={bal} CU | active_assignments={active_n}",
         flush=True,
     )
     return info
@@ -1078,6 +1132,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-url", default="", help="Optional existing/mock Qwen3-TTS server URL (skips Colab VM)")
     parser.add_argument("--api-key", default="", help="Optional API key when --base-url is used")
     parser.add_argument("--timeout-sec", type=int, default=1200, help="Subprocess timeout in seconds for TTS synthesis (default: 1200)")
+    parser.add_argument("--wait-colab-sec", type=int, default=480, help="Max seconds to wait if a sibling Colab VM is currently active (default: 480, 0 disables wait)")
     parser.add_argument("--max-total-chars", type=int, default=12000, help="Max total spoken characters across planned chapters (default: 12000)")
     parser.add_argument("--force", action="store_true", help="Force re-synthesis even when local audio already matches scriptSha256 and editionId")
     parser.add_argument("--dry-run-script", action="store_true", help="Print compiled dual-anchor script JSON without running TTS")
@@ -1143,7 +1198,7 @@ def main(argv: list[str] | None = None) -> int:
     using_external_server = bool(args.base_url.strip())
     _preflight_check_scripts(using_external_server=using_external_server)
     if not using_external_server:
-        _check_colab_login_and_balance()
+        _check_colab_login_and_balance(wait_colab_sec=max(0, int(args.wait_colab_sec)))
 
     billing_receipt: dict[str, Any] = {}
     billing_verified = True

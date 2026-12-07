@@ -50,6 +50,7 @@ function parseTtsCliArgs(argv = process.argv.slice(2)) {
         speed: '1.03',
         maxHeadlines: '10',
         timeoutSec: 1200,
+        waitColabSec: 480,
         maxTotalChars: 12000,
         force: false,
         dryRunScript: false,
@@ -88,6 +89,12 @@ function parseTtsCliArgs(argv = process.argv.slice(2)) {
         } else if (arg.startsWith('--timeout-sec=')) {
             const n = parseInt(eqVal(arg), 10);
             if (!isNaN(n) && n > 0) opts.timeoutSec = n;
+        } else if (arg === '--wait-colab-sec' && argv[i + 1]) {
+            const n = parseInt(argv[++i], 10);
+            if (!isNaN(n) && n >= 0) opts.waitColabSec = n;
+        } else if (arg.startsWith('--wait-colab-sec=')) {
+            const n = parseInt(eqVal(arg), 10);
+            if (!isNaN(n) && n >= 0) opts.waitColabSec = n;
         } else if (arg === '--max-total-chars' && argv[i + 1]) {
             const n = parseInt(argv[++i], 10);
             if (!isNaN(n) && n >= 0) opts.maxTotalChars = n;
@@ -155,6 +162,8 @@ async function runTtsSynthesis(customOptions = {}) {
         String(opts.maxHeadlines || '10'),
         '--timeout-sec',
         String(timeoutSec),
+        '--wait-colab-sec',
+        String(Math.max(0, Number.isFinite(Number(opts.waitColabSec)) ? Number(opts.waitColabSec) : 480)),
         '--max-total-chars',
         String(maxTotalChars),
         '--data-dir',
