@@ -49,8 +49,8 @@ function parseTtsCliArgs(argv = process.argv.slice(2)) {
         gpu: 'L4',
         speed: '1.03',
         maxHeadlines: '10',
-        timeoutSec: 1200,
-        waitColabSec: 480,
+        timeoutSec: 2700,
+        waitColabSec: 1200,
         maxTotalChars: 12000,
         force: false,
         dryRunScript: false,
@@ -146,7 +146,7 @@ async function runTtsSynthesis(customOptions = {}) {
     const opts = { ...parseTtsCliArgs([]), ...customOptions };
     const pyBin = resolveColabPython();
     const pyScript = path.join(__dirname, 'ag-generate-tts.py');
-    const timeoutSec = Math.max(30, Number(opts.timeoutSec) || 1200);
+    const timeoutSec = Math.max(30, Number(opts.timeoutSec) || 2700);
     const maxTotalChars = Number.isFinite(Number(opts.maxTotalChars)) ? Number(opts.maxTotalChars) : 12000;
 
     const pyArgs = [
@@ -163,7 +163,7 @@ async function runTtsSynthesis(customOptions = {}) {
         '--timeout-sec',
         String(timeoutSec),
         '--wait-colab-sec',
-        String(Math.max(0, Number.isFinite(Number(opts.waitColabSec)) ? Number(opts.waitColabSec) : 480)),
+        String(Math.max(0, Number.isFinite(Number(opts.waitColabSec)) ? Number(opts.waitColabSec) : 1200)),
         '--max-total-chars',
         String(maxTotalChars),
         '--data-dir',
